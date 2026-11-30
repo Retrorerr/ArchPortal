@@ -11,7 +11,7 @@ arch=('aarch64')
 license=('GPL-3.0-or-later')
 url='https://tracker.debian.org/pkg/fakeroot'
 depends=('glibc' 'filesystem' 'sed' 'util-linux' 'sh')
-makedepends=('git' 'autoconf' 'automake' 'libtool')
+makedepends=('git' 'autoconf' 'automake' 'libtool' 'po4a')
 source=("fakeroot-archive::git+https://github.com/eworm-de/fakeroot.git#tag=upstream/${pkgver}-2026-01-17-8d7bc2eb")
 sha256sums=('SKIP')
 
@@ -29,6 +29,8 @@ build() {
     --disable-static \
     --with-ipc=tcp
   make
+  cd doc
+  po4a -k 0 --rm-backups --variable 'srcdir=../doc/' po4a/po4a.cfg
 }
 
 package() {
