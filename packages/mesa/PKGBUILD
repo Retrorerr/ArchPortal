@@ -66,13 +66,8 @@ makedepends=(
 options=(!lto !debug)
 source=(
   "mesa-27.0.0-devel-20261129.tar.gz::https://github.com/lfdevs/mesa-for-android-container/archive/refs/tags/mesa-27.0.0-devel-20261129.tar.gz"
-  'patches/0001-portal-kgsl-pipe-wait-timeout.patch'
-  'patches/0002-portal-freedreno-blitter-scissor.patch'
-  'patches/0003-portal-freedreno-a8xx-3d-clear.patch'
-  'patches/0004-portal-turnip-kgsl-priority.patch'
-  'patches/0005-portal-va-mediacodec-fixes.patch'
 )
-sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
+sha256sums=('SKIP')
 
 prepare() {
   ln -sfn "mesa-for-android-container-mesa-27.0.0-devel-20261129" mesa
@@ -85,7 +80,7 @@ prepare() {
     0004-portal-turnip-kgsl-priority.patch \
     0005-portal-va-mediacodec-fixes.patch; do
     echo "Applying $p"
-    patch --batch --forward --no-backup-if-mismatch -Np1 -i "$srcdir/$p"
+    patch --batch --forward --no-backup-if-mismatch -Np1 -i "$startdir/patches/$p"
   done
 }
 

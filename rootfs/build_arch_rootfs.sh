@@ -127,6 +127,8 @@ PACKAGES=(
   gwenview
   spectacle
   okular
+  kdialog
+  qt6-tools
   kinfocenter
   kio-extras
   kscreen
@@ -171,9 +173,10 @@ pacman --config "$BUILD_PACMAN_CONF" --root "$ROOTFS" --cachedir /var/cache/pacm
 echo "==> Verifying Portal custom packages in rootfs"
 for pkg in kwin mesa vulkan-freedreno xorg-xwayland; do
   ver="$(pacman --root "$ROOTFS" -Q "$pkg")"
-  echo "  $ver"
-  if [[ "$ver" != *portal* ]]; then
-    echo "ERROR: expected [portal] build of $pkg, got: $ver" >&2
+  desc="$(pacman --root "$ROOTFS" -Qi "$pkg" | awk -F': ' '/^Description/{print $2}')"
+  echo "  $ver ($desc)"
+  if [[ "$desc" != *Portal* ]]; then
+    echo "ERROR: expected [portal] build of $pkg, got: $ver ($desc)" >&2
     exit 1
   fi
 done
@@ -227,11 +230,11 @@ Target = *
 [Action]
 Description = Synchronizing Portal desktop integration...
 When = PostTransaction
-Exec = /bin/sh -c 'chmod 0644 /etc/passwd /etc/group 2>/dev/null || true; [ -x /usr/local/bin/portal-firefox-prefs ] && /usr/local/bin/portal-firefox-prefs 2>/dev/null || true; [ -x /usr/local/bin/portal-chromium-entries ] && /usr/local/bin/portal-chromium-entries --refresh 2>/dev/null || true'
+Exec = /bin/sh -c 'chmod 0644 /etc/passwd /etc/group 2>/dev/null || true; [ -x /usr/local/bin/portal-firefox-prefs ] && /usr/local/bin/portal-firefox-prefs 2>/dev/null || true; [ -x /usr/local/bin/localdesktop-no-sandbox-entries ] && /usr/local/bin/localdesktop-no-sandbox-entries --refresh 2>/dev/null || true'
 EOF
 
 echo "==> Configuring locale, hostname, user, sudoers, and keyring"
-sed -i 's/^#en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' "$ROOTFS/etc/locale.gen"
+sed -i 's/^#en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/; s/^#en_GB.UTF-8 UTF-8/en_GB.UTF-8 UTF-8/' "$ROOTFS/etc/locale.gen"
 echo "LANG=en_US.UTF-8" > "$ROOTFS/etc/locale.conf"
 echo "portal" > "$ROOTFS/etc/hostname"
 cat > "$ROOTFS/etc/hosts" <<'EOF'
