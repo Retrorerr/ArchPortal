@@ -46,13 +46,9 @@ Include = /etc/pacman.d/mirrorlist
 EOF
 
 PACKAGES=(
-  # Base Arch Linux ARM userspace + AUR/makepkg toolchain (no kernel/bootloader)
+  # Minimal Arch Linux ARM base (no kernel/bootloader; AUR toolchain is opt-in)
   filesystem
   glibc
-  base-devel
-  fakeroot
-  yay
-  pacman-contrib
   bash
   bash-completion
   coreutils
@@ -70,34 +66,20 @@ PACKAGES=(
   ca-certificates
   iproute2
   iputils
-  bind
-  net-tools
-  lsof
   procps-ng
   psmisc
-  man-db
-  man-pages
   less
   which
   file
   nano
-  vim
   git
   curl
   wget
   openssh
-  rsync
-  jq
-  ripgrep
-  fd
-  bc
   unzip
   zip
   zstd
   xz
-  7zip
-  htop
-  fastfetch
   python
   python-gobject
   python-dbus
@@ -117,14 +99,15 @@ PACKAGES=(
   dbus
   dbus-daemon-units
 
-  # Portal custom GPU + compositor + XWayland stack (from [portal])
+  # Portal custom GPU + compositor + XWayland + TCP fakeroot stack (from [portal])
   mesa
   vulkan-freedreno
   vulkan-mesa-implicit-layers
   xorg-xwayland
   kwin
+  fakeroot
 
-  # KDE Plasma 6 desktop + core apps
+  # KDE Plasma 6 desktop + bare-minimum everyday apps
   plasma-desktop
   plasma-workspace
   breeze
@@ -136,11 +119,9 @@ PACKAGES=(
   xdg-desktop-portal-gtk
   konsole
   dolphin
-  kate
   ark
-  gwenview
+  kate
   spectacle
-  okular
   kdialog
   qt6-tools
   kinfocenter
@@ -183,7 +164,7 @@ pacman --config "$BUILD_PACMAN_CONF" --root "$ROOTFS" --cachedir /var/cache/pacm
 
 # Sanity-verify our [portal] packages actually won over [extra]
 echo "==> Verifying Portal custom packages in rootfs"
-for pkg in kwin mesa vulkan-freedreno xorg-xwayland fakeroot yay; do
+for pkg in kwin mesa vulkan-freedreno xorg-xwayland fakeroot; do
   ver="$(pacman --root "$ROOTFS" -Q "$pkg")"
   desc="$(pacman --root "$ROOTFS" -Qi "$pkg" | awk -F': ' '/^Description/{print $2}')"
   echo "  $ver ($desc)"
