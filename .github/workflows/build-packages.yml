@@ -5,27 +5,40 @@ on:
     branches: [main]
     paths:
       - 'packages/**'
-      - '.github/workflows/build-packages.yml'
   workflow_dispatch:
     inputs:
       packages:
-        description: 'Comma-separated packages to build (all, or subset of xorg-xwayland,kwin,mesa)'
+        description: 'Comma-separated packages to build (all, none, or subset of xorg-xwayland,kwin,mesa)'
         required: false
         default: 'all'
+      publish_from_run:
+        description: 'Optional previous run ID to download pkg-* artifacts from instead of rebuilding'
+        required: false
+        default: ''
 
 permissions:
   contents: write
+  actions: read
 
 jobs:
   select:
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.pick.outputs.matrix }}
+      should_build: ${{ steps.pick.outputs.should_build }}
+      source_run: ${{ steps.pick.outputs.source_run }}
     steps:
       - id: pick
         uses: actions/github-script@v7
         with:
           script: |
+            const sourceRun = (context.payload.inputs?.publish_from_run || '').trim();
+            if (sourceRun) {
+              core.setOutput('matrix', '[]');
+              core.setOutput('should_build', 'false');
+              core.setOutput('source_run', sourceRun);
+              return;
+            }
             const raw = (context.payload.inputs?.packages || 'all').trim();
             const all = ['xorg-xwayland', 'kwin', 'mesa'];
             const list = raw === 'all' || !raw
@@ -38,10 +51,13 @@ jobs:
               }
             }
             core.setOutput('matrix', JSON.stringify(list));
+            core.setOutput('should_build', 'true');
+            core.setOutput('source_run', '');
 
   build:
     name: Build ${{ matrix.pkg }} (aarch64)
     needs: select
+    if: ${{ needs.select.outputs.should_build == 'true' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 120
     strategy:
@@ -105,19 +121,34 @@ jobs:
 
   publish-repo:
     name: Publish [portal] pacman repo
-    needs: build
+    needs: [select, build]
+    if: ${{ !failure() && !cancelled() && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
     runs-on: ubuntu-24.04-arm
     steps:
       - name: Download newly built packages
+        if: ${{ needs.select.outputs.should_build == 'true' }}
         uses: actions/download-artifact@v4
         with:
           pattern: pkg-*
           path: repo-stage
           merge-multiple: true
 
+      - name: Download packages from previous run
+        if: ${{ needs.select.outputs.source_run != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p repo-stage-raw repo-stage
+          gh run download "${{ needs.select.outputs.source_run }}" -p 'pkg-*' -D repo-stage-raw
+          find repo-stage-raw -type f -name '*.pkg.tar.*' -exec cp -v {} repo-stage/ \;
+          ls -lh repo-stage
+
       - name: Merge with existing release packages (for partial rebuilds)
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           mkdir -p repo-final
@@ -166,6 +197,7 @@ jobs:
       - name: Publish repo-aarch64 GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           if ! gh release view repo-aarch64 >/dev/null 2>&1; then
