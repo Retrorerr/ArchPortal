@@ -100,6 +100,13 @@ enum {
     ANLAND_DEVICE_IN_DISPLAY_TRANSFORM = 19,
 };
 
+#ifndef DISPLAY_TRANSFORM_NORMAL
+#define DISPLAY_TRANSFORM_NORMAL 0
+#define DISPLAY_TRANSFORM_90     1
+#define DISPLAY_TRANSFORM_180    2
+#define DISPLAY_TRANSFORM_270    3
+#endif
+
 /* Touch/button action codes carried by ANLAND_DEVICE_IN_TOUCH /
  * ANLAND_DEVICE_IN_KEY (evdev-style, wire-compatible with the transport). */
 enum {
