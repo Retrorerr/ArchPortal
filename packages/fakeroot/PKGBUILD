@@ -1,0 +1,41 @@
+# Portal build of Arch Linux fakeroot using TCP IPC (--with-ipc=tcp).
+# Android kernels disable SysV IPC (CONFIG_SYSVIPC=n), causing stock
+# SysV fakeroot to fail with "Function not implemented" during makepkg/AUR builds.
+
+pkgname=fakeroot
+epoch=2
+pkgver=1.37.2
+pkgrel=1.1
+pkgdesc='Tool for simulating superuser privileges (Portal TCP IPC build)'
+arch=('aarch64')
+license=('GPL-3.0-or-later')
+url='https://tracker.debian.org/pkg/fakeroot'
+depends=('glibc' 'filesystem' 'sed' 'util-linux' 'sh')
+makedepends=('git' 'autoconf' 'automake' 'libtool')
+source=("fakeroot-archive::git+https://github.com/eworm-de/fakeroot.git#tag=upstream/${pkgver}-2026-01-17-8d7bc2eb")
+sha256sums=('SKIP')
+
+prepare() {
+  ln -sfn fakeroot-archive fakeroot
+  cd "${pkgname}"
+  autoreconf -fi
+}
+
+build() {
+  cd "${pkgname}"
+  ./configure \
+    --prefix=/usr \
+    --libdir=/usr/lib/libfakeroot \
+    --disable-static \
+    --with-ipc=tcp
+  make
+}
+
+package() {
+  cd "${pkgname}"
+  make DESTDIR="${pkgdir}" install
+
+  install -dm0755 "${pkgdir}/usr/lib/ld.so.conf.d/"
+  echo '/usr/lib/libfakeroot' > "${pkgdir}/usr/lib/ld.so.conf.d/fakeroot.conf"
+  install -Dm0644 README "${pkgdir}/usr/share/doc/${pkgname}/README"
+}

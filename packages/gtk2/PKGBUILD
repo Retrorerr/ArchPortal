@@ -1,0 +1,89 @@
+# Portal native ARM64 build of GTK 2 (legacy) for Steam ARM64 (steamui.so) and GTK2 apps.
+
+pkgname=gtk2
+pkgver=2.24.33
+pkgrel=5.1
+pkgdesc='GObject-based multi-platform GUI toolkit (legacy, Portal build)'
+url='https://www.gtk.org/'
+arch=('aarch64')
+license=('LGPL-2.1-or-later')
+depends=(
+  at-spi2-core
+  cairo
+  desktop-file-utils
+  fontconfig
+  gdk-pixbuf2
+  glib2
+  glibc
+  gtk-update-icon-cache
+  libcups
+  librsvg
+  libx11
+  libxcomposite
+  libxcursor
+  libxdamage
+  libxext
+  libxfixes
+  libxi
+  libxinerama
+  libxrandr
+  libxrender
+  pango
+  shared-mime-info
+)
+makedepends=(
+  glib2-devel
+  gobject-introspection
+  python
+)
+provides=(
+  libgailutil.so
+  libgdk-x11-2.0.so
+  libgtk-x11-2.0.so
+)
+install=gtk2.install
+source=(
+  "https://download.gnome.org/sources/gtk+/2.24/gtk+-${pkgver}.tar.xz"
+  gtk-query-immodules-2.0.hook
+  0002-Stop-looking-for-modules-in-cwd.patch
+)
+sha256sums=(
+  'ac2ac757f5942d318a311a54b0c80b5ef295f299c2a73c632f6bfb1ff49cc6da'
+  'SKIP'
+  'SKIP'
+)
+
+prepare() {
+  cd "gtk+-${pkgver}"
+  patch -Np1 -i "${srcdir}/0002-Stop-looking-for-modules-in-cwd.patch"
+}
+
+build() {
+  cd "gtk+-${pkgver}"
+  CFLAGS+=" -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=implicit-function-declaration -Wno-error=int-conversion"
+  ./configure \
+    --prefix=/usr \
+    --sysconfdir=/etc \
+    --localstatedir=/var \
+    --with-xinput=yes \
+    --disable-gtk-doc \
+    --disable-man
+  sed -i -e 's/ -shared / -Wl,-O1,--as-needed\0/g' libtool
+  make
+}
+
+package() {
+  cd "gtk+-${pkgver}"
+  make DESTDIR="${pkgdir}" install
+
+  install -Dm644 /dev/stdin "${pkgdir}/usr/share/gtk-2.0/gtkrc" <<END
+gtk-icon-theme-name = "breeze-dark"
+gtk-theme-name = "Breeze"
+gtk-font-name = "Noto Sans 10"
+END
+
+  install -Dm644 "${srcdir}/gtk-query-immodules-2.0.hook" -t "${pkgdir}/usr/share/libalpm/hooks"
+
+  # Provided by gtk-update-icon-cache (GTK 4)
+  rm -f "${pkgdir}/usr/bin/gtk-update-icon-cache"
+}

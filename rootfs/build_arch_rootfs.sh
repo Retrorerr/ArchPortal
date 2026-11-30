@@ -46,9 +46,13 @@ Include = /etc/pacman.d/mirrorlist
 EOF
 
 PACKAGES=(
-  # Base Arch Linux ARM userspace (no kernel/bootloader/systemd-boot)
+  # Base Arch Linux ARM userspace + AUR/makepkg toolchain (no kernel/bootloader)
   filesystem
   glibc
+  base-devel
+  fakeroot
+  yay
+  pacman-contrib
   bash
   bash-completion
   coreutils
@@ -66,8 +70,13 @@ PACKAGES=(
   ca-certificates
   iproute2
   iputils
+  bind
+  net-tools
+  lsof
   procps-ng
   psmisc
+  man-db
+  man-pages
   less
   which
   file
@@ -77,6 +86,11 @@ PACKAGES=(
   curl
   wget
   openssh
+  rsync
+  jq
+  ripgrep
+  fd
+  bc
   unzip
   zip
   zstd
@@ -169,7 +183,7 @@ pacman --config "$BUILD_PACMAN_CONF" --root "$ROOTFS" --cachedir /var/cache/pacm
 
 # Sanity-verify our [portal] packages actually won over [extra]
 echo "==> Verifying Portal custom packages in rootfs"
-for pkg in kwin mesa vulkan-freedreno xorg-xwayland; do
+for pkg in kwin mesa vulkan-freedreno xorg-xwayland fakeroot yay; do
   ver="$(pacman --root "$ROOTFS" -Q "$pkg")"
   desc="$(pacman --root "$ROOTFS" -Qi "$pkg" | awk -F': ' '/^Description/{print $2}')"
   echo "  $ver ($desc)"
@@ -228,8 +242,12 @@ Target = *
 [Action]
 Description = Synchronizing Portal desktop integration...
 When = PostTransaction
-Exec = /bin/sh -c 'chmod 0644 /etc/passwd /etc/group 2>/dev/null || true; [ -x /usr/local/bin/portal-firefox-prefs ] && /usr/local/bin/portal-firefox-prefs 2>/dev/null || true; [ -x /usr/local/bin/localdesktop-no-sandbox-entries ] && /usr/local/bin/localdesktop-no-sandbox-entries --refresh 2>/dev/null || true'
+Exec = /bin/sh -c 'chmod 0644 /etc/passwd /etc/group 2>/dev/null || true; [ -e /etc/os-release ] || [ ! -e /usr/lib/os-release ] || ln -sf ../usr/lib/os-release /etc/os-release; [ -e /usr/lib/dbus-daemon-launch-helper ] && chown root:dbus /usr/lib/dbus-daemon-launch-helper 2>/dev/null && chmod 4754 /usr/lib/dbus-daemon-launch-helper 2>/dev/null || true; [ -e /usr/lib/qt6/plugins/discover/fwupd-backend.so ] && mv -f /usr/lib/qt6/plugins/discover/fwupd-backend.so /usr/lib/qt6/plugins/discover/fwupd-backend.portal-disabled 2>/dev/null || true; [ -x /usr/local/bin/portal-firefox-prefs ] && /usr/local/bin/portal-firefox-prefs 2>/dev/null || true; [ -x /usr/local/bin/localdesktop-no-sandbox-entries ] && /usr/local/bin/localdesktop-no-sandbox-entries --refresh 2>/dev/null || true'
 EOF
+
+# Tune makepkg for fast multi-core AUR builds without debug bloat.
+sed -i 's/^#MAKEFLAGS=.*/MAKEFLAGS="-j$(nproc)"/' "$ROOTFS/etc/makepkg.conf"
+ln -sf ../usr/lib/os-release "$ROOTFS/etc/os-release"
 
 echo "==> Configuring locale, hostname, user, sudoers, and keyring"
 sed -i 's/^#en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/; s/^#en_GB.UTF-8 UTF-8/en_GB.UTF-8 UTF-8/' "$ROOTFS/etc/locale.gen"
