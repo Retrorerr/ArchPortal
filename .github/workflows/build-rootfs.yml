@@ -61,7 +61,9 @@ jobs:
             bash -euo pipefail -c '
               sed -i "s/^CheckSpace/#CheckSpace/" /etc/pacman.conf
               grep -q "^DisableSandbox" /etc/pacman.conf || sed -i "/^\[options\]/a DisableSandbox" /etc/pacman.conf
-              pacman -Sy --noconfirm --needed python zstd
+              pacman-key --init || true
+              pacman-key --populate archlinuxarm || true
+              pacman -Syu --noconfirm --needed python zstd
 
               bash /work/rootfs/build_arch_rootfs.sh /work/portal-repo /tmp/arch-rootfs "$VERSION"
 
