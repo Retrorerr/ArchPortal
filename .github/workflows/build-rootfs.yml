@@ -1,0 +1,98 @@
+name: Build ArchPortal Rootfs
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_suffix:
+        description: 'Optional version suffix (default: YYYY.MM.DD.run_number)'
+        required: false
+        default: ''
+  workflow_run:
+    workflows: ["Build ArchPortal Packages"]
+    types: [completed]
+
+permissions:
+  contents: write
+
+jobs:
+  build-rootfs:
+    name: Build Arch Linux ARM + KDE Plasma 6 rootfs
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine release version
+        id: ver
+        run: |
+          set -euo pipefail
+          suffix="${{ github.event.inputs.version_suffix }}"
+          if [[ -z "$suffix" ]]; then
+            suffix="$(date -u +%Y.%m.%d).${{ github.run_number }}"
+          fi
+          version="arch-arm64-${suffix}"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=runtime-${version}" >> "$GITHUB_OUTPUT"
+          echo "archive=portal-${version}.tar.zst" >> "$GITHUB_OUTPUT"
+
+      - name: Download [portal] pacman repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$PWD/portal-repo"
+          gh release download repo-aarch64 --dir "$PWD/portal-repo"
+          ls -lh "$PWD/portal-repo"
+
+      - name: Build and pack Arch Linux ARM KDE Plasma 6 rootfs
+        run: |
+          set -euo pipefail
+          mkdir -p "$PWD/out"
+          docker run --rm --privileged \
+            -v "$PWD:/work" \
+            -e "VERSION=${{ steps.ver.outputs.version }}" \
+            -e "TAG=${{ steps.ver.outputs.tag }}" \
+            -e "ARCHIVE=${{ steps.ver.outputs.archive }}" \
+            -e "COMMIT=${{ github.sha }}" \
+            -e "REPO_SLUG=${{ github.repository }}" \
+            lfdevs/archlinuxarm:base-devel \
+            bash -euo pipefail -c '
+              sed -i "s/^CheckSpace/#CheckSpace/" /etc/pacman.conf
+              grep -q "^DisableSandbox" /etc/pacman.conf || sed -i "/^\[options\]/a DisableSandbox" /etc/pacman.conf
+              pacman -Sy --noconfirm --needed python zstd
+
+              bash /work/rootfs/build_arch_rootfs.sh /work/portal-repo /tmp/arch-rootfs "$VERSION"
+
+              python3 /work/rootfs/pack_rootfs.py \
+                --rootfs /tmp/arch-rootfs \
+                --output "/work/out/$ARCHIVE" \
+                --version "$VERSION" \
+                --url "https://github.com/${REPO_SLUG}/releases/download/${TAG}/${ARCHIVE}" \
+                --source-commit "$COMMIT" \
+                --manifest /work/out/arch-runtime.json
+
+              rm -rf /tmp/arch-rootfs
+            '
+          ls -lh out/
+          cat out/arch-runtime.json
+
+      - name: Publish rootfs release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${{ steps.ver.outputs.tag }}"
+          version="${{ steps.ver.outputs.version }}"
+          gh release create "$tag" \
+            --title "ArchPortal Runtime ${version}" \
+            --notes-file out/arch-runtime.json \
+            out/portal-*.tar.zst \
+            out/arch-runtime.json
+
+      - name: Upload manifest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: arch-runtime-manifest
+          path: out/arch-runtime.json
+          retention-days: 30

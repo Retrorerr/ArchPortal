@@ -1,0 +1,18 @@
+--- a/src/freedreno/drm/kgsl/kgsl_pipe.c
++++ b/src/freedreno/drm/kgsl/kgsl_pipe.c
+@@ -122,7 +122,14 @@
+ kgsl_pipe_wait(struct fd_pipe *pipe, const struct fd_fence *fence, uint64_t timeout)
+ {
+     struct kgsl_pipe *kgsl_pipe = to_kgsl_pipe(pipe);
+-    return wait_timestamp_safe(pipe->dev->fd, kgsl_pipe->queue_id, fence->kfence, timeout);
++    /* timeout is in ns, KGSL's is a 32-bit count of ms where 0 waits
++     * forever. Round up so a sub-ms wait isn't infinite, and clamp so a
++     * long one doesn't wrap; KGSL takes anything over INT_MAX ms as
++     * infinite, so ~0 still waits forever.
++     */
++    uint64_t timeout_ms = timeout / 1000000 + (timeout % 1000000 != 0);
++    return wait_timestamp_safe(pipe->dev->fd, kgsl_pipe->queue_id, fence->kfence,
++                               MIN2(timeout_ms, UINT32_MAX));
+ }
+ 
+ static void

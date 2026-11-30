@@ -1,0 +1,245 @@
+# Maintainer: Portal / ArchPortal
+# Mesa 27.0.0-devel (lfdevs/mesa-for-android-container) + Portal KGSL/A8xx/Turnip/VA-API fixes.
+
+pkgbase=mesa
+pkgname=(
+  mesa
+  vulkan-freedreno
+  vulkan-mesa-implicit-layers
+  vulkan-mesa-layers
+)
+pkgver=27.0.0
+_pkgver=${pkgver/[a-z]/-&}
+pkgrel=93.portal1
+epoch=1
+pkgdesc="Open-source OpenGL/Vulkan/VA-API drivers (Portal KGSL + Turnip + MediaCodec VA)"
+url="https://www.mesa3d.org/"
+arch=(aarch64)
+license=("MIT AND BSD-3-Clause AND SGI-B-2.0")
+makedepends=(
+  clang-libs
+  directx-headers
+  expat
+  glibc
+  libdisplay-info
+  libdrm
+  libelf
+  libgcc
+  libglvnd
+  libpng
+  libstdc++
+  libva
+  libx11
+  libxcb
+  libxext
+  libxml2
+  libxrandr
+  libxshmfence
+  libxxf86vm
+  llvm
+  llvm-libs
+  lm_sensors
+  spirv-llvm-translator
+  spirv-tools
+  systemd-libs
+  vulkan-icd-loader
+  wayland
+  xcb-util-keysyms
+  zlib
+  zstd
+  clang
+  cmake
+  elfutils
+  glslang
+  libclc
+  meson
+  ninja
+  python-lxml
+  python-mako
+  python-packaging
+  python-ply
+  python-pycparser
+  python-yaml
+  wayland-protocols
+  xorgproto
+)
+options=(!lto !debug)
+source=(
+  "mesa-27.0.0-devel-20261129.tar.gz::https://github.com/lfdevs/mesa-for-android-container/archive/refs/tags/mesa-27.0.0-devel-20261129.tar.gz"
+  'patches/0001-portal-kgsl-pipe-wait-timeout.patch'
+  'patches/0002-portal-freedreno-blitter-scissor.patch'
+  'patches/0003-portal-freedreno-a8xx-3d-clear.patch'
+  'patches/0004-portal-turnip-kgsl-priority.patch'
+  'patches/0005-portal-va-mediacodec-fixes.patch'
+)
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
+
+prepare() {
+  ln -sfn "mesa-for-android-container-mesa-27.0.0-devel-20261129" mesa
+  cd mesa
+  echo "$_pkgver-arch$epoch.$pkgrel" >VERSION
+  for p in \
+    0001-portal-kgsl-pipe-wait-timeout.patch \
+    0002-portal-freedreno-blitter-scissor.patch \
+    0003-portal-freedreno-a8xx-3d-clear.patch \
+    0004-portal-turnip-kgsl-priority.patch \
+    0005-portal-va-mediacodec-fixes.patch; do
+    echo "Applying $p"
+    patch --batch --forward --no-backup-if-mismatch -Np1 -i "$srcdir/$p"
+  done
+}
+
+build() {
+  local meson_options=(
+    --optimization 2
+    -D android-libbacktrace=disabled
+    -D b_ndebug=true
+    -D gallium-drivers=freedreno,zink,virgl,llvmpipe
+    -D gallium-extra-hud=true
+    -D gallium-mediafoundation=disabled
+    -D gallium-rusticl=false
+    -D gles1=disabled
+    -D html-docs=disabled
+    -D intel-rt=disabled
+    -D intel-virtio-experimental=true
+    -D libunwind=disabled
+    -D microsoft-clc=disabled
+    -D sysprof=false
+    -D valgrind=disabled
+    -D video-codecs=all
+    -D gallium-va=enabled
+    -D termux-va-bridge=enabled
+    -D termux-va-wayland-shim=enabled
+    -D vulkan-drivers=freedreno
+    -D vulkan-layers=device-select,overlay,screenshot,vram-report-limit
+    -D egl=enabled
+    -D gles2=enabled
+    -D glvnd=enabled
+    -D glx=dri
+    -D freedreno-kmds=kgsl
+  )
+
+  CFLAGS+=" -g1"
+  CXXFLAGS+=" -g1"
+  export MESON_PACKAGE_CACHE_DIR="$srcdir"
+
+  arch-meson mesa build "${meson_options[@]}"
+  meson compile -C build -j "${JOBS:-$(nproc)}"
+}
+
+_pick() {
+  local p="$1" f d; shift
+  for f; do
+    d="$srcdir/$p/${f#$pkgdir/}"
+    mkdir -p "$(dirname "$d")"
+    mv -v "$f" "$d"
+    rmdir -p --ignore-fail-on-non-empty "$(dirname "$f")"
+  done
+}
+
+package_mesa() {
+  depends=(
+    expat
+    glibc
+    libdrm
+    libelf
+    libgcc
+    libglvnd
+    libstdc++
+    libx11
+    libxcb
+    libxext
+    libxshmfence
+    libxxf86vm
+    llvm-libs
+    lm_sensors
+    spirv-tools
+    wayland
+    zlib
+    zstd
+  )
+  optdepends=("opengl-man-pages: for the OpenGL API man pages")
+  provides=(
+    "libva-mesa-driver=$epoch:$pkgver-$pkgrel"
+    "mesa-libgl=$epoch:$pkgver-$pkgrel"
+    libva-driver
+    opengl-driver
+  )
+  conflicts=(
+    'libva-mesa-driver<1:24.2.7-1'
+    'mesa-libgl<17.0.1-2'
+  )
+  replaces=(
+    'libva-mesa-driver<1:24.2.7-1'
+    'mesa-libgl<17.0.1-2'
+  )
+
+  meson install -C build --destdir "$pkgdir" --no-rebuild
+
+  (
+    local libdir=usr/lib
+    cd "$pkgdir"
+
+    _pick vkfdreno $libdir/libvulkan_freedreno.so
+    _pick vkfdreno usr/share/vulkan/icd.d/freedreno_icd.*.json
+
+    _pick vkdevice $libdir/libVkLayer_MESA_device_select.so
+    _pick vkdevice usr/share/vulkan/implicit_layer.d
+
+    _pick vklayer $libdir/libVkLayer_*.so
+    _pick vklayer usr/bin/mesa-*-control.py
+    _pick vklayer usr/share/vulkan/explicit_layer.d
+
+    ln -sr $libdir/libGLX_{mesa,indirect}.so.0
+  )
+
+  install -Dm644 mesa/docs/license.rst -t "$pkgdir/usr/share/licenses/$pkgname"
+}
+
+package_vulkan-freedreno() {
+  pkgdesc="Open-source Vulkan driver for Adreno GPUs (Portal KGSL Turnip)"
+  depends=(
+    expat
+    glibc
+    libdisplay-info
+    libdrm
+    libgcc
+    libstdc++
+    libx11
+    libxcb
+    libxshmfence
+    spirv-tools
+    systemd-libs
+    vulkan-icd-loader
+    vulkan-mesa-implicit-layers
+    wayland
+    xcb-util-keysyms
+    zlib
+    zstd
+  )
+  optdepends=("vulkan-mesa-layers: additional vulkan layers")
+  provides=(vulkan-driver)
+
+  mv vkfdreno/* "$pkgdir"
+  install -Dm644 mesa/docs/license.rst -t "$pkgdir/usr/share/licenses/$pkgname"
+}
+
+package_vulkan-mesa-implicit-layers() {
+  pkgdesc="Mesa's implicit Vulkan layers"
+  depends=(glibc libdrm libxcb wayland)
+  conflicts=(vulkan-mesa-device-select)
+  replaces=(vulkan-mesa-device-select)
+
+  mv vkdevice/* "$pkgdir"
+  install -Dm644 mesa/docs/license.rst -t "$pkgdir/usr/share/licenses/$pkgname"
+}
+
+package_vulkan-mesa-layers() {
+  pkgdesc="Mesa's explicit Vulkan layers"
+  depends=(glibc libgcc libpng libstdc++ python)
+  conflicts=(vulkan-mesa-layer)
+  replaces=(vulkan-mesa-layer)
+
+  mv vklayer/* "$pkgdir"
+  install -Dm644 mesa/docs/license.rst -t "$pkgdir/usr/share/licenses/$pkgname"
+}

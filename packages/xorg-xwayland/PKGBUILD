@@ -1,0 +1,95 @@
+# Maintainer: Portal / ArchPortal
+# Arch Linux ARM xorg-xwayland 24.1.15 with KGSL surfaceless + Portal leak/depth-24 fixes.
+
+pkgname=xorg-xwayland
+pkgver=24.1.15
+pkgrel=1.portal1
+arch=('aarch64')
+license=(
+    LicenseRef-Adobe-Display-PostScript
+    BSD-3-Clause
+    LicenseRef-DEC-3-Clause
+    HPND
+    LicenseRef-HPND-sell-MIT-disclaimer-xserver
+    HPND-sell-variant
+    ICU
+    ISC
+    MIT
+    MIT-open-group
+    NTP
+    SGI-B-2.0
+    SMLNJ
+    X11
+    X11-distribute-modifications-variant
+)
+groups=('xorg')
+url="https://xorg.freedesktop.org"
+pkgdesc="run X clients under wayland (Portal KGSL surfaceless build)"
+depends=(
+    'nettle' 'libepoxy' 'libxfont2' 'pixman'
+    'xorg-server-common' 'libxcvt' 'mesa'
+    'libglvnd' 'libxau' 'wayland' 'libdrm' 'libtirpc'
+    'libei' 'libxshmfence' 'libdecor' 'glibc'
+)
+makedepends=(
+    'meson' 'ninja' 'xorgproto' 'xtrans' 'libxkbfile' 'dbus'
+    'xorg-font-util' 'wayland-protocols' 'mesa-libgl' 'systemd'
+)
+source=(
+    "https://xorg.freedesktop.org/archive/individual/xserver/xwayland-$pkgver.tar.xz"
+    'patches/0001-xwayland-support-kgsl-dmabuf-v3-fallback-paths.patch'
+    'patches/0002-xwayland-glamor-add-KGSL-surfaceless-backend-path.patch'
+    'patches/0003-xwayland-dri3-support-KGSL-surfaceless-client-render.patch'
+    'patches/0004-xwayland-scope-KGSL-frame-callback-recovery-per-window.patch'
+    'patches/0005-present-disarm-wait-fence-before-re-execution.patch'
+    'patches/0006-xwayland-do-not-rewait-after-copy.patch'
+    'patches/0007-portal-xwayland-kgsl-frame-callback-recovery-leak.patch'
+    'patches/0008-portal-xwayland-kgsl-opaque-format-for-depth-24-windows.patch'
+)
+sha512sums=(
+    '15f1d64e1a1f8fb8469f4cea90c696eba19739e29c44edeb44c0052565158e6c5ea51dab6969412257a96f8769e77fd83a369835e00477a52e6ac3745457ac91'
+    'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP'
+)
+provides=('xorg-server-xwayland')
+conflicts=('xorg-server-xwayland')
+replaces=('xorg-server-xwayland')
+
+prepare() {
+  cd "xwayland-$pkgver"
+  for p in \
+    0001-xwayland-support-kgsl-dmabuf-v3-fallback-paths.patch \
+    0002-xwayland-glamor-add-KGSL-surfaceless-backend-path.patch \
+    0003-xwayland-dri3-support-KGSL-surfaceless-client-render.patch \
+    0004-xwayland-scope-KGSL-frame-callback-recovery-per-window.patch \
+    0005-present-disarm-wait-fence-before-re-execution.patch \
+    0006-xwayland-do-not-rewait-after-copy.patch \
+    0007-portal-xwayland-kgsl-frame-callback-recovery-leak.patch \
+    0008-portal-xwayland-kgsl-opaque-format-for-depth-24-windows.patch; do
+    echo "Applying $p"
+    patch --batch --forward --no-backup-if-mismatch -Np1 -i "$srcdir/$p"
+  done
+}
+
+build() {
+  arch-meson "xwayland-$pkgver" build \
+    -D ipv6=true \
+    -D xvfb=false \
+    -D xdmcp=false \
+    -D xcsecurity=true \
+    -D dri3=true \
+    -D glamor=true \
+    -D libdecor=true \
+    -D xkb_dir=/usr/share/X11/xkb \
+    -D xkb_output_dir=/var/lib/xkb
+
+  meson configure build
+  ninja -C build -j "${JOBS:-$(nproc)}"
+}
+
+package() {
+  DESTDIR="${pkgdir}" ninja -C build install
+  rm "${pkgdir}"/usr/lib/xorg/protocol.txt
+  rmdir "${pkgdir}"/usr/lib/xorg
+  rm "${pkgdir}"/usr/share/man/man1/Xserver.1
+  install -m644 -Dt "${pkgdir}/usr/share/licenses/${pkgname}" "xwayland-$pkgver/COPYING"
+}

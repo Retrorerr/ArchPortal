@@ -1,0 +1,36 @@
+--- a/src/freedreno/vulkan/tu_knl_kgsl.cc
++++ b/src/freedreno/vulkan/tu_knl_kgsl.cc
+@@ -76,13 +76,32 @@
+                      IOCTL_KGSL_GPUOBJ_SYNC, &sync);
+ }
+ 
++/* KGSL context priority for Vulkan queues (0 highest, 15 lowest; contexts
++ * created without one get KGSL's default, 8). freedreno's GL contexts
++ * (compositors, Xwayland, desktop shells) never pass a priority, so they
++ * run at 8 and Vulkan used to share their ring buffer: a game keeping the
++ * GPU busy delayed every compositor frame by hundreds of milliseconds.
++ * One level below the default lets KGSL preempt Vulkan work for them.
++ * TU_KGSL_PRIORITY overrides it.  */
++static uint32_t
++kgsl_queue_priority(void)
++{
++   static int priority = -1;
++   if (priority < 0) {
++      int value = debug_get_num_option("TU_KGSL_PRIORITY", 12);
++      priority = CLAMP(value, 0, 15);
++   }
++   return priority;
++}
++
+ static int
+ kgsl_submitqueue_new(struct tu_device *dev, struct tu_queue *queue)
+ {
+    struct kgsl_drawctxt_create req = {
+       .flags = KGSL_CONTEXT_SAVE_GMEM |
+               KGSL_CONTEXT_NO_GMEM_ALLOC |
+-              KGSL_CONTEXT_PREAMBLE,
++              KGSL_CONTEXT_PREAMBLE |
++              (kgsl_queue_priority() << KGSL_CONTEXT_PRIORITY_SHIFT),
+    };
+ 
+    int ret = safe_ioctl(dev->physical_device->local_fd, IOCTL_KGSL_DRAWCTXT_CREATE, &req);

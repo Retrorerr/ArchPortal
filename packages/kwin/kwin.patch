@@ -1,0 +1,544 @@
+--- a/src/backends/CMakeLists.txt
++++ b/src/backends/CMakeLists.txt
+@@ -1,3 +1,4 @@
++add_subdirectory(anland)
+ add_subdirectory(drm)
+ add_subdirectory(fakeinput)
+ add_subdirectory(libinput)
+--- a/src/main_wayland.cpp
++++ b/src/main_wayland.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include "config-kwin.h"
+ 
++#include "backends/anland/anland_backend.h"
+ #include "backends/drm/drm_backend.h"
+ #include "backends/virtual/virtual_backend.h"
+ #include "backends/wayland/wayland_backend.h"
+@@ -411,6 +412,7 @@
+                                      i18n("Exits this instance so it can be restarted by kwin_wayland_wrapper."));
+ 
+     QCommandLineOption drmOption(QStringLiteral("drm"), i18n("Render through drm node."));
++    QCommandLineOption anlandOption(QStringLiteral("anland"), i18n("Render to the anland display daemon."));
+     QCommandLineOption locale1Option(QStringLiteral("locale1"), i18n("Extract locale information from locale1 rather than the user's configuration"));
+ 
+     QCommandLineParser parser;
+@@ -435,6 +437,7 @@
+     parser.addOption(heightOption);
+     parser.addOption(scaleOption);
+     parser.addOption(outputCountOption);
++    parser.addOption(anlandOption);
+     parser.addOption(drmOption);
+     parser.addOption(locale1Option);
+     parser.addOption(fullscreenOption);
+@@ -497,6 +500,7 @@
+         X11,
+ #endif
+         Wayland,
++        Anland,
+         Virtual,
+     };
+ 
+@@ -506,7 +510,9 @@
+     qreal outputScale = 1;
+ 
+     // Decide what backend to use.
+-    if (parser.isSet(drmOption)) {
++    if (parser.isSet(anlandOption) || qEnvironmentVariableIsSet("ANLAND_SOCKET")) {
++        backendType = BackendType::Anland;
++    } else if (parser.isSet(drmOption)) {
+         backendType = BackendType::Kms;
+ #if KWIN_BUILD_X11
+     } else if (parser.isSet(x11DisplayOption)) {
+@@ -564,6 +570,12 @@
+     }
+ 
+     switch (backendType) {
++    case BackendType::Anland: {
++        const QString anlandSocket = qEnvironmentVariable("ANLAND_SOCKET");
++        a.setSession(KWin::Session::create(KWin::Session::Type::Noop));
++        a.setOutputBackend(std::make_unique<KWin::AnlandBackend>(anlandSocket));
++        break;
++    }
+     case BackendType::Kms:
+         a.setSession(KWin::Session::create());
+         if (!a.session()) {
+--- a/src/wayland/transaction.cpp
++++ b/src/wayland/transaction.cpp
+@@ -270,6 +270,12 @@
+ void Transaction::watchDmaBuf(TransactionEntry *entry)
+ {
+ #if defined(Q_OS_LINUX)
++    // EGL already waits for composited client buffers before sampling them.
++    // Keep the generic behavior unless the Anland launcher opts into this path.
++    if (qEnvironmentVariableIntValue("ANLAND_SKIP_IMPLICIT_SYNC_WAIT") == 1) {
++        return;
++    }
++
+     const DmaBufAttributes *attributes = entry->buffer->dmabufAttributes();
+     if (!attributes) {
+         return;
+--- a/src/core/gpumanager.cpp
++++ b/src/core/gpumanager.cpp
+@@ -81,7 +81,7 @@
+     , m_udmabufDevId(getDevId(m_udmabuf))
+     , m_udev(std::make_unique<Udev>())
+     , m_udevMonitor(m_udev->createMonitor())
+-    , m_udevNotifier(std::make_unique<QSocketNotifier>(m_udevMonitor->fd(), QSocketNotifier::Read))
++    , m_udevNotifier(m_udevMonitor ? std::make_unique<QSocketNotifier>(m_udevMonitor->fd(), QSocketNotifier::Read) : nullptr)
+     , m_explicitRenderNodes(qEnvironmentVariableIsSet("KWIN_RENDER_NODES") ? splitPathList(qEnvironmentVariable("KWIN_RENDER_NODES")) : std::optional<QStringList>())
+ {
+     if (m_udmabuf.isValid()) {
+@@ -90,9 +90,13 @@
+             addDevice(std::move(device));
+         }
+     }
+-    m_udevMonitor->filterSubsystemDevType("drm");
+-    connect(m_udevNotifier.get(), &QSocketNotifier::activated, this, &GpuManager::handleUdevEvent);
+-    m_udevMonitor->enable();
++    if (m_udevMonitor) {
++        m_udevMonitor->filterSubsystemDevType("drm");
++        connect(m_udevNotifier.get(), &QSocketNotifier::activated, this, &GpuManager::handleUdevEvent);
++        m_udevMonitor->enable();
++    } else {
++        qCWarning(KWIN_CORE) << "udev monitor unavailable; continuing without DRM hotplug events";
++    }
+     scanForRenderDevices();
+ }
+ 
+@@ -250,10 +254,19 @@
+         }
+         addDevice(std::move(device));
+     }
++    if (m_renderDevices.empty() && qEnvironmentVariableIsSet("ANLAND_SOCKET")) {
++        const QString fallback = qEnvironmentVariable("ANLAND_DRM_DEVICE", QStringLiteral("/dev/dri/renderD128"));
++        if (auto device = RenderDevice::open(fallback)) {
++            addDevice(std::move(device));
++        }
++    }
+ }
+ 
+ void GpuManager::handleUdevEvent()
+ {
++    if (!m_udevMonitor) {
++        return;
++    }
+     while (auto udevDevice = m_udevMonitor->getDevice()) {
+         if (udevDevice->action() == QLatin1StringView("change")) {
+             auto gpu = compatibleRenderDevice(udevDevice->devNum());
+--- a/src/core/renderloop.cpp
++++ b/src/core/renderloop.cpp
+@@ -12,6 +12,12 @@
+ #include "scene/windowitem.h"
+ #include "window.h"
+ #include "workspace.h"
++
++#include <cerrno>
++#include <cstring>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include <unistd.h>
+ 
+ using namespace std::chrono_literals;
+ 
+@@ -288,8 +294,60 @@
+     d->safetyMargin = safetyMargin;
+ }
+ 
++namespace
++{
++// Portal Anland damage hint: Anland presentation is consumer-driven, so without
++// input the host only selects on a 1 Hz heartbeat unless KWin nudges its DGRAM
++// damage socket whenever a real scene/layer repaint is scheduled.
++void anlandSendDamageHint()
++{
++    static const bool enabled = qEnvironmentVariableIsSet("ANLAND_SOCKET");
++    if (!enabled) {
++        return;
++    }
++    static int hintFd = -1;
++    static std::chrono::steady_clock::time_point lastAttempt{};
++    if (hintFd < 0) {
++        const auto now = std::chrono::steady_clock::now();
++        if (lastAttempt.time_since_epoch().count() != 0 && now - lastAttempt < 1s) {
++            return;
++        }
++        lastAttempt = now;
++        QByteArray path = qgetenv("ANLAND_DAMAGE_SOCKET");
++        if (path.isEmpty()) {
++            path = QByteArrayLiteral("/tmp/anland/damage.sock");
++        }
++        sockaddr_un addr{};
++        addr.sun_family = AF_UNIX;
++        if (static_cast<size_t>(path.size()) >= sizeof(addr.sun_path)) {
++            return;
++        }
++        std::memcpy(addr.sun_path, path.constData(), static_cast<size_t>(path.size()));
++        const int fd = ::socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
++        if (fd < 0) {
++            return;
++        }
++        if (::connect(fd, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)) != 0) {
++            ::close(fd);
++            return;
++        }
++        hintFd = fd;
++    }
++    const char byte = 1;
++    if (::send(hintFd, &byte, 1, MSG_DONTWAIT | MSG_NOSIGNAL) < 0) {
++        if (errno != EAGAIN && errno != EWOULDBLOCK) {
++            ::close(hintFd);
++            hintFd = -1;
++        }
++    }
++}
++} // namespace
++
+ void RenderLoop::scheduleRepaint(Item *item, OutputLayer *outputLayer, std::optional<std::chrono::steady_clock::time_point> presentNotBefore)
+ {
++    if (item || outputLayer) {
++        anlandSendDamageHint();
++    }
+     if (d->preparingNewFrame) {
+         return;
+     }
+--- a/src/input.cpp
++++ b/src/input.cpp
+@@ -74,8 +74,14 @@
+ 
+ #include "osd.h"
+ #include "wayland/xdgshell.h"
++#include <QSet>
+ #include <cmath>
++#include <cstddef>
++#include <cstring>
+ #include <linux/input.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include <unistd.h>
+ 
+ using namespace std::literals;
+ 
+@@ -3158,6 +3164,150 @@
+     }
+ };
+ 
++#if KWIN_BUILD_X11
++/*
++ * Portal: dismiss X11 popup grabs on presses outside Xwayland.
++ */
++class XwaylandPopupGrabFilter : public QObject, public InputEventFilter
++{
++public:
++    explicit XwaylandPopupGrabFilter(QObject *parent)
++        : QObject(parent)
++        , InputEventFilter(InputFilterOrder::Popup)
++    {
++    }
++
++    bool pointerButton(PointerButtonEvent *event) override
++    {
++        if (event->state == PointerButtonState::Pressed) {
++            if (!forwardPress(event->position, event->nativeButton, event->timestamp)) {
++                return false;
++            }
++            m_buttons.insert(event->nativeButton);
++            return true;
++        }
++        return m_buttons.remove(event->nativeButton);
++    }
++
++    bool touchDown(TouchDownEvent *event) override
++    {
++        if (!forwardPress(event->pos, BTN_LEFT, event->time)) {
++            return false;
++        }
++        m_touches.insert(event->id);
++        return true;
++    }
++
++    bool touchMotion(TouchMotionEvent *event) override
++    {
++        return m_touches.contains(event->id);
++    }
++
++    bool touchUp(TouchUpEvent *event) override
++    {
++        return m_touches.remove(event->id);
++    }
++
++    bool touchCancel() override
++    {
++        m_touches.clear();
++        return false;
++    }
++
++    bool tabletToolTipEvent(TabletToolTipEvent *event) override
++    {
++        if (event->type == TabletToolTipEvent::Press) {
++            m_tabletTip = forwardPress(event->position, BTN_LEFT, event->timestamp);
++            return m_tabletTip;
++        }
++        const bool swallow = m_tabletTip;
++        m_tabletTip = false;
++        return swallow;
++    }
++
++private:
++    static X11Window *topmostMenu()
++    {
++        if (!workspace()) {
++            return nullptr;
++        }
++        const auto &stacking = workspace()->stackingOrder();
++        for (auto it = stacking.crbegin(); it != stacking.crend(); ++it) {
++            auto window = qobject_cast<X11Window *>(*it);
++            if (!window || !window->isUnmanaged() || window->isDeleted() || !window->surface() || !window->readyForPainting()) {
++                continue;
++            }
++            if (!QRectF(workspace()->geometry()).intersects(window->frameGeometry())) {
++                continue;
++            }
++            const WindowType type = window->windowType();
++            if (type == WindowType::PopupMenu || type == WindowType::DropdownMenu
++                || type == WindowType::ComboBox || type == WindowType::Unknown) {
++                return window;
++            }
++        }
++        return nullptr;
++    }
++
++    static bool xPointerGrabbed()
++    {
++        xcb_connection_t *connection = kwinApp()->x11Connection();
++        if (!connection) {
++            return false;
++        }
++        const xcb_grab_pointer_cookie_t cookie = xcb_grab_pointer(connection, false, kwinApp()->x11RootWindow(), 0,
++                                                                  XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC,
++                                                                  XCB_WINDOW_NONE, XCB_CURSOR_NONE, XCB_CURRENT_TIME);
++        UniqueCPtr<xcb_grab_pointer_reply_t> reply(xcb_grab_pointer_reply(connection, cookie, nullptr));
++        if (!reply) {
++            return false;
++        }
++        if (reply->status == XCB_GRAB_STATUS_SUCCESS) {
++            xcb_ungrab_pointer(connection, XCB_CURRENT_TIME);
++            xcb_flush(connection);
++            return false;
++        }
++        return reply->status == XCB_GRAB_STATUS_ALREADY_GRABBED || reply->status == XCB_GRAB_STATUS_FROZEN;
++    }
++
++    bool forwardPress(const QPointF &pos, quint32 button, std::chrono::microseconds time)
++    {
++        X11Window *menu = topmostMenu();
++        if (!menu) {
++            return false;
++        }
++        if (qobject_cast<X11Window *>(input()->findToplevel(pos))) {
++            return false;
++        }
++        if (!xPointerGrabbed()) {
++            return false;
++        }
++
++        auto seat = waylandServer()->seat();
++        seat->setTimestamp(time);
++        seat->notifyPointerEnter(menu->surface(), pos, menu->inputTransformation());
++        seat->notifyPointerFrame();
++        seat->notifyPointerButton(button, PointerButtonState::Pressed);
++        seat->notifyPointerFrame();
++        seat->notifyPointerButton(button, PointerButtonState::Released);
++        seat->notifyPointerFrame();
++
++        Window *focus = input()->pointer()->focus();
++        if (focus && focus->surface()) {
++            seat->notifyPointerEnter(focus->surface(), input()->pointer()->pos(), focus->inputTransformation());
++        } else {
++            seat->notifyPointerLeave();
++        }
++        seat->notifyPointerFrame();
++        return true;
++    }
++
++    QSet<quint32> m_buttons;
++    QSet<qint32> m_touches;
++    bool m_tabletTip = false;
++};
++#endif
++
+ void InputRedirection::setupInputFilters()
+ {
+     if (kwinApp()->session()->capabilities() & Session::Capability::SwitchTerminal) {
+@@ -3206,6 +3356,10 @@
+ 
+     m_popupFilter = std::make_unique<PopupInputFilter>();
+     installInputEventFilter(m_popupFilter.get());
++
++#if KWIN_BUILD_X11
++    installInputEventFilter(new XwaylandPopupGrabFilter(this));
++#endif
+ 
+     m_decorationFilter = std::make_unique<DecorationEventFilter>();
+     installInputEventFilter(m_decorationFilter.get());
+@@ -3437,6 +3591,40 @@
+     return m_idleInhibitors;
+ }
+ 
++namespace
++{
++int s_portalInhibitLeaseFd = -1;
++
++void portalUpdateScreenInhibitLease(bool inhibited)
++{
++    if (inhibited) {
++        if (s_portalInhibitLeaseFd >= 0) {
++            return;
++        }
++        const QByteArray name = qgetenv("PORTAL_SCREEN_INHIBIT_SOCKET");
++        sockaddr_un address{};
++        address.sun_family = AF_UNIX;
++        if (name.isEmpty() || static_cast<size_t>(name.size()) >= sizeof(address.sun_path)) {
++            return;
++        }
++        std::memcpy(address.sun_path + 1, name.constData(), static_cast<size_t>(name.size()));
++        const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
++        if (fd < 0) {
++            return;
++        }
++        if (::connect(fd, reinterpret_cast<const sockaddr *>(&address),
++                      static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + name.size())) != 0) {
++            ::close(fd);
++            return;
++        }
++        s_portalInhibitLeaseFd = fd;
++    } else if (s_portalInhibitLeaseFd >= 0) {
++        ::close(s_portalInhibitLeaseFd);
++        s_portalInhibitLeaseFd = -1;
++    }
++}
++} // namespace
++
+ void InputRedirection::addIdleInhibitor(Window *inhibitor)
+ {
+     if (!m_idleInhibitors.contains(inhibitor)) {
+@@ -3444,6 +3632,7 @@
+         for (IdleDetector *idleDetector : std::as_const(m_idleDetectors)) {
+             idleDetector->setInhibited(true);
+         }
++        portalUpdateScreenInhibitLease(true);
+     }
+ }
+ 
+@@ -3453,6 +3642,7 @@
+         for (IdleDetector *idleDetector : std::as_const(m_idleDetectors)) {
+             idleDetector->setInhibited(false);
+         }
++        portalUpdateScreenInhibitLease(false);
+     }
+ }
+ 
+--- a/src/plugins/qpa/backingstore.h
++++ b/src/plugins/qpa/backingstore.h
+@@ -9,6 +9,7 @@
+ */
+ #pragma once
+ 
++#include <QImage>
+ #include <QPointer>
+ 
+ #include <qpa/qplatformbackingstore.h>
+@@ -37,6 +38,8 @@
+ private:
+     GraphicsBufferRef m_buffer;
+     std::unique_ptr<GraphicsBufferView> m_bufferView;
++    QImage m_fallbackImage;
++    bool m_usingFallback = false;
+ };
+ 
+ }
+--- a/src/plugins/qpa/backingstore.cpp
++++ b/src/plugins/qpa/backingstore.cpp
+@@ -25,26 +25,43 @@
+ 
+ BackingStore::BackingStore(QWindow *window)
+     : QPlatformBackingStore(window)
++    , m_fallbackImage(1, 1, QImage::Format_ARGB32_Premultiplied)
+ {
+ }
+ 
+ QPaintDevice *BackingStore::paintDevice()
+ {
++    if (m_usingFallback || !m_bufferView || m_bufferView->isNull()) {
++        return &m_fallbackImage;
++    }
+     return m_bufferView->image();
+ }
+ 
+ void BackingStore::resize(const QSize &size, const QRegion &staticContents)
+ {
+-    QPlatformWindow *platformWindow = static_cast<QPlatformWindow *>(window()->handle());
+-    platformWindow->invalidateSurface();
++    m_bufferView.reset();
++    m_buffer = nullptr;
++    if (QPlatformWindow *platformWindow = window()->handle()) {
++        platformWindow->invalidateSurface();
++    }
++    m_usingFallback = false;
+ }
+ 
+ void BackingStore::beginPaint(const QRegion &region)
+ {
+     Window *platformWindow = static_cast<Window *>(window()->handle());
++    m_bufferView.reset();
++    m_usingFallback = false;
++    if (!platformWindow) {
++        m_buffer = nullptr;
++        m_usingFallback = true;
++        return;
++    }
+     Swapchain *swapchain = platformWindow->swapchain(nullptr, {{DRM_FORMAT_ARGB8888, {DRM_FORMAT_MOD_LINEAR}}});
+     if (!swapchain) {
+         qCCritical(KWIN_QPA, "Failed to create a swapchain for the backing store!");
++        m_buffer = nullptr;
++        m_usingFallback = true;
+         return;
+     }
+ 
+@@ -52,6 +69,7 @@
+     const auto slot = swapchain->acquire();
+     if (!slot) {
+         qCCritical(KWIN_QPA, "Failed to acquire a graphics buffer for the backing store");
++        m_usingFallback = true;
+         return;
+     }
+     m_buffer = slot->buffer();
+@@ -59,12 +77,17 @@
+     m_bufferView = std::make_unique<GraphicsBufferView>(m_buffer.get(), GraphicsBuffer::Read | GraphicsBuffer::Write);
+     if (m_bufferView->isNull()) {
+         qCCritical(KWIN_QPA) << "Failed to map a graphics buffer for the backing store";
++        m_bufferView.reset();
++        m_buffer = nullptr;
++        m_usingFallback = true;
+         return;
+     }
+ 
+     if (oldBuffer && oldBuffer != m_buffer && oldBuffer->size() == m_buffer->size()) {
+         const GraphicsBufferView oldView(oldBuffer.get(), GraphicsBuffer::Read);
+-        std::memcpy(m_bufferView->image()->bits(), oldView.image()->constBits(), oldView.image()->sizeInBytes());
++        if (!oldView.isNull()) {
++            std::memcpy(m_bufferView->image()->bits(), oldView.image()->constBits(), oldView.image()->sizeInBytes());
++        }
+     }
+ 
+     QImage *image = m_bufferView->image();
+@@ -88,6 +111,9 @@
+ void BackingStore::flush(QWindow *window, const QRegion &region, const QPoint &offset)
+ {
+     Window *platformWindow = static_cast<Window *>(window->handle());
++    if (!platformWindow || m_usingFallback || !m_buffer) {
++        return;
++    }
+     InternalWindow *internalWindow = platformWindow->internalWindow();
+     if (!internalWindow) {
+         return;

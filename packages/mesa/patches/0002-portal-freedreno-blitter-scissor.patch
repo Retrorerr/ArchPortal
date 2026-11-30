@@ -1,0 +1,21 @@
+--- a/src/gallium/drivers/freedreno/freedreno_blitter.c
++++ b/src/gallium/drivers/freedreno/freedreno_blitter.c
+@@ -80,7 +80,17 @@
+                                 ctx->streamout.targets, MESA_PRIM_UNKNOWN);
+    util_blitter_save_rasterizer(ctx->blitter, ctx->rasterizer);
+    util_blitter_save_viewport(ctx->blitter, &ctx->viewport[0]);
+-   util_blitter_save_scissor(ctx->blitter, &ctx->scissor[0]);
++   /* ctx->scissor holds inclusive max bounds, but the blitter restores the
++    * saved scissor through set_scissor_states(), which takes exclusive ones
++    * and subtracts 1 again.  Save it in the exclusive form so a blit does
++    * not shrink the scissor that the state tracker believes is still bound.
++    */
++   struct pipe_scissor_state scissor = ctx->scissor[0];
++   if (scissor.minx <= scissor.maxx && scissor.miny <= scissor.maxy) {
++      scissor.maxx++;
++      scissor.maxy++;
++   }
++   util_blitter_save_scissor(ctx->blitter, &scissor);
+    util_blitter_save_fragment_shader(ctx->blitter, ctx->prog.fs);
+    util_blitter_save_blend(ctx->blitter, ctx->blend);
+    util_blitter_save_depth_stencil_alpha(ctx->blitter, ctx->zsa);

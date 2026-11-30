@@ -1,0 +1,66 @@
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc
+@@ -637,6 +637,24 @@
+    return (buffers & FD_BUFFER_DEPTH) && zsbuf->lrz;
+ }
+ 
++/* Whether a clear has to be drawn on the 3d pipe rather than fast-cleared.
++ *
++ * Multisample clears always need it.  On A8XX the kernel owns RB_CCU_CNTL
++ * and enables GMEM fast clear, which freedreno keeps disabled on A7XX.  A
++ * fast-cleared GMEM block only gets its clear value written when the tile is
++ * stored, and when the context is preempted while a bin is rendered (which
++ * happens all the time while SurfaceFlinger composites a display on the GPU)
++ * the blocks that were cleared but not drawn are never stored and keep their
++ * old contents.  A 3d clear writes the values into GMEM like any draw.
++ */
++template <chip CHIP>
++static bool
++clear_on_3d_pipe(struct fd_context *ctx)
++{
++   return ctx->batch->framebuffer.samples > 1 || CHIP >= A8XX;
++}
++
++template <chip CHIP>
+ static bool
+ fd6_clear(struct fd_context *ctx, enum fd_buffer_mask buffers,
+           const union pipe_color_union *color, double depth,
+@@ -645,8 +663,9 @@
+    struct pipe_framebuffer_state *pfb = &ctx->batch->framebuffer;
+    struct fd_batch_subpass *subpass = ctx->batch->subpass;
+    unsigned color_buffers = buffers >> 2;
+-
+-   if (pfb->samples > 1) {
++   const bool clear_3d = clear_on_3d_pipe<CHIP>(ctx);
++
++   if (clear_3d) {
+       /* we need to do multisample clear on 3d pipe, so fallback to u_blitter.
+        * But we do this ourselves so that we can still benefit from LRZ, as
+        * normally zfunc==ALWAYS would invalidate LRZ.  So we want to mark the
+@@ -661,7 +680,7 @@
+       /* If we won't be able to do any fast-clears, avoid pointlessly
+        * splitting out a new subpass:
+        */
+-      if (pfb->samples > 1 && !do_lrz_clear(ctx, buffers))
++      if (clear_3d && !do_lrz_clear(ctx, buffers))
+          return true;
+ 
+       subpass = fd_batch_create_subpass(ctx->batch);
+@@ -694,7 +713,7 @@
+    }
+ 
+    /* We've already done the fallback 3d clear: */
+-   if (pfb->samples > 1)
++   if (clear_3d)
+       return true;
+ 
+    u_foreach_bit (i, color_buffers)
+@@ -715,7 +734,7 @@
+    disable_thread_safety_analysis
+ {
+    struct fd_context *ctx = fd_context(pctx);
+-   ctx->clear = fd6_clear;
++   ctx->clear = fd6_clear<CHIP>;
+    ctx->update_draw = fd6_update_draw<CHIP>;
+    fd6_update_draw<CHIP>(ctx);
+ }

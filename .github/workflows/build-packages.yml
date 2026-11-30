@@ -1,0 +1,185 @@
+name: Build ArchPortal Packages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'packages/**'
+      - '.github/workflows/build-packages.yml'
+  workflow_dispatch:
+    inputs:
+      packages:
+        description: 'Comma-separated packages to build (all, or subset of xorg-xwayland,kwin,mesa)'
+        required: false
+        default: 'all'
+
+permissions:
+  contents: write
+
+jobs:
+  select:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.pick.outputs.matrix }}
+    steps:
+      - id: pick
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const raw = (context.payload.inputs?.packages || 'all').trim();
+            const all = ['xorg-xwayland', 'kwin', 'mesa'];
+            const list = raw === 'all' || !raw
+              ? all
+              : raw.split(',').map(s => s.trim()).filter(Boolean);
+            for (const p of list) {
+              if (!all.includes(p)) {
+                core.setFailed(`Unknown package: ${p}`);
+                return;
+              }
+            }
+            core.setOutput('matrix', JSON.stringify(list));
+
+  build:
+    name: Build ${{ matrix.pkg }} (aarch64)
+    needs: select
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        pkg: ${{ fromJSON(needs.select.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build ${{ matrix.pkg }} in Arch Linux ARM container
+        run: |
+          set -euo pipefail
+          mkdir -p "$PWD/out/${{ matrix.pkg }}"
+          docker run --rm \
+            -v "$PWD:/work" \
+            -e "PKG=${{ matrix.pkg }}" \
+            lfdevs/archlinuxarm:base-devel \
+            bash -euo pipefail -c '
+              # Ensure pacman works smoothly inside container
+              sed -i "s/^CheckSpace/#CheckSpace/" /etc/pacman.conf
+              grep -q "^DisableSandbox" /etc/pacman.conf || sed -i "/^\[options\]/a DisableSandbox" /etc/pacman.conf
+              pacman-key --init || true
+              pacman-key --populate archlinuxarm || true
+              pacman -Syu --noconfirm --needed base-devel git sudo
+
+              id -u builder >/dev/null 2>&1 || useradd -m -s /bin/bash builder
+              echo "builder ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/builder
+              chmod 0440 /etc/sudoers.d/builder
+
+              rm -rf /tmp/pkgbuild
+              cp -a "/work/packages/$PKG" /tmp/pkgbuild
+              chown -R builder:builder /tmp/pkgbuild
+
+              su - builder -c "
+                set -euo pipefail
+                cd /tmp/pkgbuild
+                export JOBS=$(nproc)
+                export MAKEFLAGS=\"-j$(nproc)\"
+                export PKGEXT=\".pkg.tar.zst\"
+                makepkg -s --noconfirm --nocheck --skippgpcheck
+              "
+
+              mkdir -p "/work/out/$PKG"
+              shopt -s nullglob
+              for f in /tmp/pkgbuild/*.pkg.tar.*; do
+                base="$(basename "$f")"
+                # GitHub Releases sanitizes colons in filenames; replace ":" with "_"
+                # before repo-add so %FILENAME% in portal.db matches the exact URL.
+                safe="${base//:/_}"
+                cp -v "$f" "/work/out/$PKG/$safe"
+              done
+              ls -lh "/work/out/$PKG"
+            '
+
+      - name: Upload built packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-${{ matrix.pkg }}
+          path: out/${{ matrix.pkg }}/*.pkg.tar.*
+          retention-days: 14
+
+  publish-repo:
+    name: Publish [portal] pacman repo
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Download newly built packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pkg-*
+          path: repo-stage
+          merge-multiple: true
+
+      - name: Merge with existing release packages (for partial rebuilds)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p repo-final
+          if gh release view repo-aarch64 >/dev/null 2>&1; then
+            gh release download repo-aarch64 --pattern '*.pkg.tar.*' --dir repo-existing || true
+            shopt -s nullglob
+            for old in repo-existing/*.pkg.tar.*; do
+              cp -n "$old" repo-final/ || true
+            done
+          fi
+          # Overwrite matching package base names with freshly built packages
+          python3 - <<'PY'
+          import pathlib, re, shutil
+          stage = pathlib.Path("repo-stage")
+          final = pathlib.Path("repo-final")
+          def pkgname(fn: str) -> str:
+              # name-ver-rel-arch.pkg.tar.zst -> strip last 3 dash-separated fields
+              base = re.sub(r"\.pkg\.tar\..*$", "", fn)
+              return "-".join(base.split("-")[:-3])
+          new_names = {pkgname(p.name) for p in stage.glob("*.pkg.tar.*")}
+          for old in list(final.glob("*.pkg.tar.*")):
+              if pkgname(old.name) in new_names:
+                  old.unlink()
+          for new in stage.glob("*.pkg.tar.*"):
+              shutil.copy2(new, final / new.name)
+          PY
+          ls -lh repo-final
+
+      - name: Generate pacman repo DB (portal.db / portal.files)
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -v "$PWD/repo-final:/repo" \
+            lfdevs/archlinuxarm:base-devel \
+            bash -euo pipefail -c '
+              cd /repo
+              rm -f portal.db* portal.files*
+              repo-add portal.db.tar.gz *.pkg.tar.*
+              # GitHub Releases does not store symlinks; publish concrete portal.db/portal.files
+              rm -f portal.db portal.files
+              cp portal.db.tar.gz portal.db
+              cp portal.files.tar.gz portal.files
+              ls -lh
+            '
+
+      - name: Publish repo-aarch64 GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if ! gh release view repo-aarch64 >/dev/null 2>&1; then
+            gh release create repo-aarch64 \
+              --title "ArchPortal [portal] aarch64 pacman repository" \
+              --notes "Custom Arch Linux ARM aarch64 packages for Portal (KWin Anland, Mesa KGSL/Turnip/VA-API, XWayland KGSL)." \
+              repo-final/*
+          else
+            # Delete stale package assets before uploading the refreshed set
+            existing="$(gh release view repo-aarch64 --json assets --jq '.assets[].name')"
+            for asset in $existing; do
+              if [[ ! -f "repo-final/$asset" ]]; then
+                gh release delete-asset repo-aarch64 "$asset" -y || true
+              fi
+            done
+            gh release upload repo-aarch64 --clobber repo-final/*
+          fi

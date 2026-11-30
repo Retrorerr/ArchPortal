@@ -1,0 +1,135 @@
+# Maintainer: Portal / ArchPortal
+# Arch Linux ARM KWin 6.8.3 with Portal's Anland backend, null-udev guard,
+# native damage hints, idle-inhibit lease, X11 popup dismiss and QPA fallback.
+
+pkgname=kwin
+pkgver=6.8.3
+_dirver=$(echo "$pkgver" | cut -d. -f1-3)
+pkgrel=3.portal1
+pkgdesc='An easy to use, but flexible, Wayland compositor (Portal Anland build)'
+arch=('aarch64')
+url='https://kde.org/plasma-desktop/'
+license=('LGPL-2.0-or-later')
+groups=('plasma')
+depends=(
+  aurorae
+  breeze
+  glibc
+  iio-sensor-proxy
+  plasma-activities
+  kauth
+  kcmutils
+  kcolorscheme
+  kconfig
+  kcoreaddons
+  kcrash
+  kdbusaddons
+  kdeclarative
+  kdecoration
+  kglobalaccel
+  kglobalacceld
+  kguiaddons
+  ki18n
+  kidletime
+  kirigami
+  kitemmodels
+  knewstuff
+  knighttime
+  knotifications
+  kpackage
+  kquickcharts
+  krunner
+  kscreenlocker
+  kservice
+  ksvg
+  kwayland
+  kwidgetsaddons
+  kwindowsystem
+  kxmlgui
+  lcms2
+  libcanberra
+  libdisplay-info
+  libdrm
+  libei
+  libepoxy
+  libevdev
+  libgcc
+  libinput
+  libpipewire
+  libqaccessibilityclient-qt6
+  libstdc++
+  libxcb
+  libxcvt
+  libxkbcommon
+  mesa
+  milou
+  pipewire-session-manager
+  libplasma
+  qt6-5compat
+  qt6-base
+  qt6-declarative
+  qt6-svg
+  qt6-tools
+  systemd-libs
+  vulkan-icd-loader
+  wayland
+  xcb-util-keysyms
+  xcb-util-wm
+)
+makedepends=(
+  cmake
+  extra-cmake-modules
+  kdoctools
+  krunner
+  ninja
+  plasma-wayland-protocols
+  python
+  vulkan-headers
+  wayland-protocols
+  xorg-xwayland
+)
+optdepends=('plasma-keyboard: virtual keyboard')
+options=(!debug)
+source=(
+  "https://download.kde.org/stable/plasma/$_dirver/$pkgname-$pkgver.tar.xz"
+  "https://invent.kde.org/plasma/kwin/-/commit/19404161bc367b87b794361915b85a14c034ec63.patch"
+  "https://invent.kde.org/plasma/kwin/-/commit/47f038220448a57e3b071b9d1d70c835e7387128.patch"
+  'kwin.patch'
+)
+sha256sums=(
+  'fd5cb783f220ea4526a9afee2f72b582c3e87ef7f91b19bc5c7a6662ffe7fbdc'
+  '657c90be8f2051f742a583e4ce38388d502ecaf0e402f2b01743ceb358836f68'
+  'cd2d27071eabe7f055d3cd0ce55d51dd7016e98b24582b74659195b2fb1f4871'
+  'SKIP'
+)
+
+prepare() {
+  local tree="$srcdir/$pkgname-$pkgver"
+  cd "$tree"
+  patch --batch --forward --no-backup-if-mismatch -Np1 -i "$srcdir/19404161bc367b87b794361915b85a14c034ec63.patch"
+  patch --batch --forward --no-backup-if-mismatch -Np1 -i "$srcdir/47f038220448a57e3b071b9d1d70c835e7387128.patch"
+  cp -a "$startdir/anland-backend" "$tree/src/backends/anland"
+  patch --batch --forward --fuzz=0 --no-backup-if-mismatch -Np1 -i "$srcdir/kwin.patch"
+}
+
+build() {
+  cmake -B build -S "$srcdir/$pkgname-$pkgver" -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX=/usr \
+    -DCMAKE_INSTALL_LIBDIR=lib \
+    -DKDE_INSTALL_LIBEXECDIR=lib \
+    -DKDE_INSTALL_USE_QT_SYS_PATHS=ON \
+    -DBUILD_TESTING=OFF
+  cmake --build build --parallel "${JOBS:-$(nproc)}"
+}
+
+package() {
+  # Pin the exact Qt6 base upstream version that KWin's private QtGui headers
+  # were compiled against so a partial `pacman -Syu` cannot break KWin ABI.
+  local _qt6_ver
+  _qt6_ver="$(pacman -Q qt6-base | awk '{print $2}' | cut -d- -f1)"
+  if [[ -n "$_qt6_ver" ]]; then
+    depends+=("qt6-base=$_qt6_ver")
+  fi
+  DESTDIR="$pkgdir" cmake --install build
+}
