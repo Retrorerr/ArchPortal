@@ -10,7 +10,7 @@ pkgname=(
 )
 pkgver=27.0.0
 _pkgver=${pkgver/[a-z]/-&}
-pkgrel=93.portal1
+pkgrel=93.1
 epoch=1
 pkgdesc="Open-source OpenGL/Vulkan/VA-API drivers (Portal KGSL + Turnip + MediaCodec VA)"
 url="https://www.mesa3d.org/"

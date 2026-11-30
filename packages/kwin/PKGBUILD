@@ -5,7 +5,7 @@
 pkgname=kwin
 pkgver=6.8.3
 _dirver=$(echo "$pkgver" | cut -d. -f1-3)
-pkgrel=3.portal1
+pkgrel=3.1
 pkgdesc='An easy to use, but flexible, Wayland compositor (Portal Anland build)'
 arch=('aarch64')
 url='https://kde.org/plasma-desktop/'
