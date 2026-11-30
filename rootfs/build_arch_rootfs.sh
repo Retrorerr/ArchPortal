@@ -130,7 +130,6 @@ PACKAGES=(
   polkit-kde-agent
   plasma-pa
   plasma-systemmonitor
-  discover
   flatpak
 
   # Audio + Camera + Input Method + Media
