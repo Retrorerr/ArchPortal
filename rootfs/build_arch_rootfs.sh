@@ -81,7 +81,7 @@ PACKAGES=(
   zip
   zstd
   xz
-  p7zip
+  7zip
   htop
   fastfetch
   python
@@ -149,8 +149,6 @@ PACKAGES=(
   libcanberra
   sound-theme-freedesktop
   ibus
-  ibus-gtk3
-  ibus-gtk4
   ffmpeg
   gst-libav
   gst-plugins-base

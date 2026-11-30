@@ -186,6 +186,9 @@ package_mesa() {
     _pick vklayer usr/share/vulkan/explicit_layer.d
 
     ln -sr $libdir/libGLX_{mesa,indirect}.so.0
+    if [ -e "$libdir/dri/libgallium_drv_video.so" ]; then
+      ln -sr "$libdir/dri/libgallium_drv_video.so" "$libdir/dri/termuxva_drv_video.so"
+    fi
   )
 
   install -Dm644 mesa/docs/license.rst -t "$pkgdir/usr/share/licenses/$pkgname"
