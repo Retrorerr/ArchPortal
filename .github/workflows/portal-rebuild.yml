@@ -1,0 +1,387 @@
+name: Rebuild [portal] packages for ALARM updates
+
+# Keeps the [portal] pacman repository (release repo-aarch64) installable on
+# Arch Linux ARM workspaces. [portal] sits above [core] and [extra], so its
+# packages pin what users get:
+#  - a pin that ALARM no longer satisfies (kwin's exact qt6-base, its Plasma
+#    series range on kdecoration, mesa's libLLVM.so soname) or a linked
+#    soname ALARM stopped shipping blocks `pacman -Syu` or breaks a program
+#    until the package is rebuilt; this workflow rebuilds it with the next
+#    pkgrel above the published one;
+#  - a newer ALARM release of kwin or xorg-xwayland is picked up by moving
+#    pkgver and rebuilding; a new release series (Plasma 6.8 -> 6.9) is built
+#    and gated but held until someone publishes it with publish_series_upgrade;
+#    mesa and fakeroot follow fork/git tags and get an issue instead.
+# Nothing is published unless the new packages install with `pacman -Syu` in a
+# clean container and every ELF file in them resolves its libraries. A failed
+# build leaves the live repository untouched and opens or updates one issue per
+# package base, which also stops retries until ALARM moves again.
+
+on:
+  schedule:
+    # Every three hours, so a Qt, LLVM or soname update in ALARM blocks
+    # `pacman -Syu` for hours rather than days.
+    - cron: '41 */3 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Build, stage and gate only: no commit, release change or issue'
+        type: boolean
+        default: true
+      force:
+        description: 'Package bases to rebuild regardless (comma-separated, or all)'
+        type: string
+        default: ''
+      allow_source_changes:
+        description: 'Allow publishing packages/<base> changes made after the published build'
+        type: boolean
+        default: false
+      publish_series_upgrade:
+        description: 'Bases whose new upstream release series may be published (e.g. kwin)'
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: portal-rebuild
+  cancel-in-progress: false
+
+env:
+  ALARM_MIRROR: http://mirror.archlinuxarm.org/aarch64
+  PORTAL_REPO: https://github.com/${{ github.repository }}/releases/download/repo-aarch64
+  DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+
+jobs:
+  check:
+    name: Compare [portal] with Arch Linux ARM
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      has_builds: ${{ steps.plan.outputs.has_builds }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The planner reads packages/* history for unpublished changes.
+          fetch-depth: 0
+
+      - name: Test the planner
+        run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
+
+      - name: Fetch portal.db
+        run: |
+          set -euo pipefail
+          mkdir -p .cache/portal
+          curl -fsSL --retry 4 -o portal-db.key "$PORTAL_REPO/portal.db"
+
+      - name: Reuse downloaded [portal] packages
+        uses: actions/cache@v4
+        with:
+          path: .cache/portal
+          key: portal-packages-${{ hashFiles('portal-db.key') }}
+
+      - name: List open rebuild issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh issue list --state open --limit 100 \
+            --search 'in:title "automatic rebuild needs attention"' \
+            --json number,title,body,comments > issues.json
+
+      - name: Plan
+        id: plan
+        env:
+          FORCE: ${{ inputs.force }}
+          ALLOW_SOURCE_CHANGES: ${{ inputs.allow_source_changes }}
+          PUBLISH_SERIES: ${{ inputs.publish_series_upgrade }}
+          # Scheduled runs read the large .files databases only when a
+          # dependency changed version; manual runs always check sonames.
+          SONAME_CHECK: ${{ github.event_name == 'schedule' && 'auto' || 'always' }}
+        run: |
+          set -euo pipefail
+          args=(--force "$FORCE" --publish-series-upgrade "$PUBLISH_SERIES" --soname-check "$SONAME_CHECK")
+          if [[ "$ALLOW_SOURCE_CHANGES" == true ]]; then
+            args+=(--allow-source-changes)
+          fi
+          python3 .github/scripts/portal_rebuild.py check \
+            --alarm "$ALARM_MIRROR" --portal "$PORTAL_REPO" --cache .cache/portal \
+            --packages-dir packages --issues-json issues.json --plan plan.json \
+            --github-output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY" "${args[@]}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plan
+          path: plan.json
+          retention-days: 30
+
+  keepalive:
+    name: Keep the schedule enabled
+    # GitHub disables scheduled workflows in public repositories after 60
+    # days without repository activity; re-enabling through the API resets
+    # that, as the keepalive actions do.
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api -X PUT "repos/${{ github.repository }}/actions/workflows/portal-rebuild.yml/enable" \
+            || echo "::warning::could not re-enable the schedule"
+
+  build:
+    name: Build ${{ matrix.base }} ${{ matrix.version }}
+    needs: check
+    if: needs.check.outputs.has_builds == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.check.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set ${{ matrix.base }} to ${{ matrix.version }}
+        env:
+          BASE: ${{ matrix.base }}
+          PKGVER: ${{ matrix.pkgver }}
+          PKGREL: ${{ matrix.pkgrel }}
+        run: |
+          python3 .github/scripts/portal_rebuild.py set-version \
+            --pkgbuild "packages/$BASE/PKGBUILD" --pkgver "$PKGVER" --pkgrel "$PKGREL"
+
+      - name: Build and test in an Arch Linux ARM container
+        env:
+          BASE: ${{ matrix.base }}
+          UPDATE_SUMS: ${{ matrix.update_sums }}
+        run: |
+          set -euo pipefail
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          docker run --rm -v "$PWD:/work" \
+            -e BASE -e UPDATE_SUMS -e ALARM_MIRROR -e SOURCE_DATE_EPOCH \
+            lfdevs/archlinuxarm:base-devel bash /work/.github/scripts/build-in-container.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-${{ matrix.base }}
+          path: out/${{ matrix.base }}/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Record the outcome
+        if: always()
+        env:
+          BASE: ${{ matrix.base }}
+          OUTCOME: ${{ job.status }}
+        run: |
+          mkdir -p result
+          printf '{"base": "%s", "outcome": "%s"}\n' "$BASE" "$OUTCOME" > "result/$BASE.json"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: result-${{ matrix.base }}
+          path: result/
+          retention-days: 14
+
+  publish:
+    name: Gate and publish
+    needs: [check, build]
+    if: always() && needs.check.result == 'success' && needs.check.outputs.has_builds == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    # Shared with Build ArchPortal Packages, so only one workflow rewrites
+    # repo-aarch64 at a time.
+    concurrency:
+      group: archportal-repo-aarch64
+      cancel-in-progress: false
+    outputs:
+      published: ${{ steps.publish.outputs.published }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: plan
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pkg-*
+          path: new
+
+      - name: Make sure zstd is available
+        run: command -v zstd >/dev/null || { sudo apt-get update && sudo apt-get install -y zstd; }
+
+      - name: Choose what to publish
+        id: pick
+        env:
+          MATRIX: ${{ needs.check.outputs.matrix }}
+        run: |
+          python3 - <<'PY' | tee -a "$GITHUB_OUTPUT"
+          import json, os
+          matrix = json.loads(os.environ["MATRIX"])
+          built = [e["base"] for e in matrix if os.path.isdir(f"new/pkg-{e['base']}")]
+          publish = [e["base"] for e in matrix if e["base"] in built and e["publish"] == "true"]
+          rebased = [e["base"] for e in matrix if e["base"] in publish and e["pkgver"]]
+          print("built=" + ",".join(built))
+          print("publish=" + ",".join(publish))
+          print("rebased=" + " ".join(rebased))
+          PY
+
+      - name: Download the live repository
+        if: steps.pick.outputs.built != ''
+        run: gh release download repo-aarch64 --dir live
+
+      - name: Stage and gate
+        if: steps.pick.outputs.built != ''
+        env:
+          BUILT: ${{ steps.pick.outputs.built }}
+          PUBLISH: ${{ steps.pick.outputs.publish }}
+        run: |
+          set -euo pipefail
+          # Gate everything that built (held series upgrades included), then
+          # the subset that will be published if it differs.
+          stages=("all:$BUILT")
+          if [[ -n "$PUBLISH" && "$PUBLISH" != "$BUILT" ]]; then
+            stages+=("publish:$PUBLISH")
+          fi
+          for entry in "${stages[@]}"; do
+            name="${entry%%:*}" bases="${entry#*:}"
+            echo "::group::Stage $name ($bases)"
+            python3 .github/scripts/portal_rebuild.py stage --live live --new new --bases "$bases" \
+              --plan plan.json --out "stage-$name" --lists "lists-$name"
+            docker run --rm -v "$PWD/stage-$name:/repo" -v "$PWD/lists-$name:/lists:ro" \
+              lfdevs/archlinuxarm:base-devel bash -euo pipefail -c '
+                cd /repo
+                rm -f portal.db portal.files
+                mapfile -t remove < /lists/repo-remove.list
+                if ((${#remove[@]})); then repo-remove portal.db.tar.gz "${remove[@]}"; fi
+                mapfile -t add < /lists/repo-add.list
+                repo-add portal.db.tar.gz "${add[@]}"
+                rm -f portal.db portal.files
+                cp portal.db.tar.gz portal.db
+                cp portal.files.tar.gz portal.files
+              '
+            python3 .github/scripts/portal_rebuild.py verify-db --old live --new "stage-$name" \
+              --packages new --bases "$bases"
+            python3 .github/scripts/portal_rebuild.py verify --alarm "$ALARM_MIRROR" --portal live \
+              --candidates new --bases "$bases" --summary "$GITHUB_STEP_SUMMARY"
+            docker run --rm -v "$PWD/stage-$name:/stage:ro" -v "$PWD:/work:ro" -e ALARM_MIRROR \
+              lfdevs/archlinuxarm:base-devel bash /work/.github/scripts/gate-in-container.sh
+            echo "::endgroup::"
+          done
+
+      - uses: actions/upload-artifact@v4
+        if: steps.pick.outputs.publish != ''
+        with:
+          name: staged-repo
+          path: stage-${{ steps.pick.outputs.publish == steps.pick.outputs.built && 'all' || 'publish' }}/
+          retention-days: 14
+
+      - name: Commit rebased PKGBUILDs
+        if: env.DRY_RUN != 'true' && steps.pick.outputs.rebased != ''
+        env:
+          REBASED: ${{ steps.pick.outputs.rebased }}
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          moved=()
+          for base in $REBASED; do
+            cp "new/pkg-$base/PKGBUILD" "packages/$base/PKGBUILD"
+            git add "packages/$base/PKGBUILD"
+            moved+=("$base $(python3 .github/scripts/portal_rebuild.py set-version --pkgbuild "packages/$base/PKGBUILD")")
+          done
+          git diff --cached --quiet && exit 0
+          list="$(printf '%s, ' "${moved[@]}")"
+          git commit -m "Rebase ${list%, } onto the Arch Linux ARM release"
+          # Land the version bump on main before publishing, so main never
+          # lags the live repository.
+          for _ in 1 2 3; do
+            if git push origin HEAD:main; then
+              exit 0
+            fi
+            git fetch origin main
+            git rebase origin/main
+          done
+          echo "::error::could not push the rebased PKGBUILDs; nothing was published"
+          exit 1
+
+      - name: Back up and publish
+        id: publish
+        if: env.DRY_RUN != 'true' && steps.pick.outputs.publish != ''
+        env:
+          PUBLISH: ${{ steps.pick.outputs.publish }}
+          BUILT: ${{ steps.pick.outputs.built }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          stage="stage-all" lists="lists-all"
+          if [[ "$PUBLISH" != "$BUILT" ]]; then
+            stage="stage-publish" lists="lists-publish"
+          fi
+          stamp="$(date -u +%Y%m%d-%H%M%S)"
+          gh release create "repo-aarch64-backup-$stamp" --latest=false --target "$GITHUB_SHA" \
+            --title "[portal] repository backup $stamp" \
+            --notes "repo-aarch64 as it was before $RUN_URL replaced $PUBLISH. To restore, upload these assets to repo-aarch64 with --clobber and delete the newer package files." \
+            live/*
+          mapfile -t added < "$lists/repo-add.list"
+          for f in "${added[@]}"; do
+            gh release upload repo-aarch64 --clobber "$stage/$f"
+          done
+          gh release upload repo-aarch64 --clobber "$stage/portal.db.tar.gz" "$stage/portal.files.tar.gz"
+          gh release upload repo-aarch64 --clobber "$stage/portal.files" "$stage/portal.db"
+          while IFS= read -r asset; do
+            [[ -n "$asset" ]] && gh release delete-asset repo-aarch64 "$asset" -y
+          done < "$lists/replaced-assets.list"
+          mkdir -p after
+          gh release download repo-aarch64 --pattern portal.db --dir after --clobber
+          cmp after/portal.db "$stage/portal.db"
+          echo "published=$PUBLISH" >> "$GITHUB_OUTPUT"
+          echo "Published $PUBLISH; previous assets kept in release repo-aarch64-backup-$stamp" >> "$GITHUB_STEP_SUMMARY"
+
+  report:
+    name: Update issues
+    needs: [check, build, publish]
+    if: always() && needs.check.result == 'success' && (github.event_name == 'schedule' || inputs.dry_run == false)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: plan
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: result-*
+          path: results
+          merge-multiple: true
+
+      - name: Open, update or close issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PUBLISHED: ${{ needs.publish.outputs.published }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 .github/scripts/portal_rebuild.py report --plan plan.json --results results \
+            --published "$PUBLISHED" --run-url "$RUN_URL"

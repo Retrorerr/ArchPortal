@@ -63,13 +63,28 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The PKGBUILD pkgrel is a floor: build the next pkgrel above the live
+      # [portal] package of the same pkgver, so a republish always reaches
+      # users, also after an automatic rebuild moved the live pkgrel on.
+      - name: Pick a pkgrel above the published package
+        env:
+          PKG: ${{ matrix.pkg }}
+        run: |
+          set -euo pipefail
+          rel="$(python3 .github/scripts/portal_rebuild.py pkgrel --pkgbuild "packages/$PKG/PKGBUILD" \
+            --portal "https://github.com/${{ github.repository }}/releases/download/repo-aarch64")"
+          python3 .github/scripts/portal_rebuild.py set-version --pkgbuild "packages/$PKG/PKGBUILD" --pkgrel "$rel"
+
       - name: Build ${{ matrix.pkg }} in Arch Linux ARM container
         run: |
           set -euo pipefail
           mkdir -p "$PWD/out/${{ matrix.pkg }}"
+          # The source commit's time becomes the builddate, which the
+          # scheduled rebuild compares with later commits to packages/.
           docker run --rm \
             -v "$PWD:/work" \
             -e "PKG=${{ matrix.pkg }}" \
+            -e "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" \
             lfdevs/archlinuxarm:base-devel \
             bash -euo pipefail -c '
               # Ensure pacman works smoothly inside container
@@ -90,6 +105,7 @@ jobs:
               su - builder -c "
                 set -euo pipefail
                 cd /tmp/pkgbuild
+                export SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH
                 export JOBS=$(nproc)
                 export MAKEFLAGS=\"-j$(nproc)\"
                 export PKGEXT=\".pkg.tar.zst\"
@@ -120,6 +136,11 @@ jobs:
     needs: [select, build]
     if: ${{ !failure() && !cancelled() && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
     runs-on: ubuntu-24.04-arm
+    # Shared with the scheduled rebuild, so only one workflow rewrites
+    # repo-aarch64 at a time.
+    concurrency:
+      group: archportal-repo-aarch64
+      cancel-in-progress: false
     steps:
       - name: Download newly built packages
         if: ${{ needs.select.outputs.should_build == 'true' }}

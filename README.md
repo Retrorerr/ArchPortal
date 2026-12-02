@@ -4,8 +4,16 @@ Arch Linux ARM (`aarch64`) + KDE Plasma 6 runtime and custom `[portal]` pacman r
 
 ## Contents
 
-- `packages/kwin/`: Arch Linux ARM KWin 6.8.3 with Portal's Anland backend (Portal Touchpad, Portal Stylus, pinch gestures, vsync-paced X11 fling, monotonic event timestamps, input-before-select flush, consumer pre-rotation, `REFRESH_DONE_SKIPPED`, native damage hints, native screen-inhibit lease, null-udev guard, X11 popup grab dismiss, and QPA backing-store fallback) plus exact `qt6-base` ABI pinning.
-- `packages/mesa/`: Mesa 27.0.0-devel (`lfdevs/mesa-for-android-container`) with KGSL winsys, Turnip Vulkan (`TU_KGSL_PRIORITY=12`), Adreno 8xx 3D-pipe clear, blitter scissor fix, KGSL wait timeout fix, and Portal's MediaCodec VA-API (`termuxva_drv_video.so`) H.264/HEVC/AV1 fixes.
+- `packages/kwin/`: Arch Linux ARM KWin 6.8.3 with Portal's Anland backend (Portal Touchpad, Portal Stylus, pinch gestures, vsync-paced X11 fling, monotonic event timestamps, input-before-select flush, consumer pre-rotation, `REFRESH_DONE_SKIPPED`, native damage hints, native screen-inhibit lease, null-udev guard, X11 popup grab dismiss, and QPA backing-store fallback) plus an exact `qt6-base` pin (KWin links Qt's private API) and a Plasma-series range on `kdecoration`.
+- `packages/mesa/`: Mesa 27.0.0-devel (`lfdevs/mesa-for-android-container`) with KGSL winsys, Turnip Vulkan (`TU_KGSL_PRIORITY=12`), Adreno 8xx 3D-pipe clear, blitter scissor fix, KGSL wait timeout fix, and Portal's MediaCodec VA-API (`termuxva_drv_video.so`) H.264/HEVC/AV1 fixes, with a versioned `libLLVM.so` dependency matching the LLVM it was built against.
 - `packages/xorg-xwayland/`: XWayland 24.1.15 with KGSL surfaceless glamor/DRI3, Present wait-fence fixes, and Portal's buffer-leak & depth-24 opaque-format fixes.
 - `rootfs/`: Automated Arch Linux ARM + KDE Plasma 6 rootfs builder and Portal `.tar.zst` packager (zstd level 19, window log 27).
 - `.github/workflows/`: Native ARM64 (`ubuntu-24.04-arm`) GitHub Actions pipelines that build and publish the `[portal]` pacman repository (`repo-aarch64`) and rootfs release tarballs (`runtime-arch-arm64-*`).
+
+## Automatic rebuilds
+
+`portal-rebuild.yml` runs every three hours and compares `[portal]` with the Arch Linux ARM `core` and `extra` databases. Because `[portal]` sits above them, a pin ALARM no longer satisfies (Qt, the Plasma series, `libLLVM.so`) or a library ALARM stopped shipping would block `pacman -Syu`. The workflow then rebuilds the package with the next pkgrel above the published one. A newer ALARM release of `kwin` or `xorg-xwayland` is rebuilt at the new version; a new release series (for example Plasma 6.9) is built and tested but only published when `publish_series_upgrade` names it. `mesa` and `fakeroot` get an issue instead.
+
+New packages are installed with `pacman -Syu` in a clean ALARM container and every ELF file in them must resolve its libraries before anything is published. Problems open or update one issue per package base. Manual runs default to `dry_run` (build and test only); `force` rebuilds named bases, and `allow_source_changes` publishes changes made under `packages/` since the last published build.
+
+Before replacing assets, the workflow copies the live repository into a `repo-aarch64-backup-<time>` release. To roll back, upload that release's assets to `repo-aarch64` with `--clobber` and delete the newer package files.
