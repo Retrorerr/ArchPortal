@@ -83,6 +83,7 @@ PACKAGES=(
   python
   python-gobject
   python-dbus
+  pacman-contrib
   xdg-user-dirs
   xdg-utils
   shared-mime-info
@@ -152,6 +153,7 @@ PACKAGES=(
   firefox
   noto-fonts
   noto-fonts-emoji
+  noto-fonts-cjk
   ttf-dejavu
   ttf-liberation
   inter-font
