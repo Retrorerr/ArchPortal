@@ -139,7 +139,8 @@ _pick() {
 # Pass "required" for a package that must link LLVM.
 _llvm_depends() {
   local ver
-  ver="$(find "$pkgdir" -type f -exec readelf -d {} + 2>/dev/null |
+  # readelf fails on the non-ELF files; that is not an error here.
+  ver="$({ find "$pkgdir" -type f -exec readelf -d {} + 2>/dev/null || :; } |
     sed -n 's/.*(NEEDED).*\[libLLVM\.so\.\([^]]*\)\]$/\1/p' | sort -u)"
   if [[ -z $ver ]]; then
     if [[ ${1-} == required ]]; then

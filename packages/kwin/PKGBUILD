@@ -138,22 +138,40 @@ build() {
 package() {
   DESTDIR="$pkgdir" cmake --install build
 
-  # KWin links Qt's private API (Qt::GuiPrivate and Qt::CorePrivate: libkwin,
-  # the QPA plugin, buttonrebinds and the dialog/killer helpers), which has no
-  # ABI promise across Qt releases, patch releases included. Pin every Qt
-  # package that ships a linked private module to the exact version kwin was
-  # built against, so a Qt update blocks `pacman -Syu` until kwin is rebuilt
-  # instead of starting to a black desktop. Both modules live in qt6-base;
-  # Qt::WaylandClientPrivate is only used by the tests, which are not built.
-  # Re-check the *Private targets in the CMakeLists.txt files on every rebase.
-  local _pkg _ver
-  for _pkg in qt6-base; do
-    _ver="$(pacman -Q "$_pkg" | awk '{print $2}')"
-    if [[ -z $_ver ]]; then
-      error "$_pkg is not installed"
+  # KWin uses Qt's private API, which has no ABI promise across Qt releases,
+  # patch releases included: a kwin built against another Qt can start to a
+  # black desktop. Qt versions its private symbols as Qt_6_PRIVATE_API, so
+  # pin every package whose library a kwin binary needs at that version to
+  # the exact version kwin was built against (6.8.3: libQt6Gui in qt6-base
+  # for libkwin, kwin_wayland and the helpers; libQt6Qml in qt6-declarative
+  # for the effects QML plugin). A Qt update then holds `pacman -Syu` until
+  # kwin is rebuilt. Reading the binaries keeps the list right across rebases.
+  local _lib _pkg _ver _libs=() _pkgs=()
+  mapfile -t _libs < <(
+    # readelf fails on the non-ELF files; that is not an error here.
+    { find "$pkgdir" -type f -exec readelf -V -W {} + 2>/dev/null || :; } |
+      awk '/^Version needs section/ {needs = 1}
+           /^Version (symbols|definition) section/ {needs = 0}
+           needs && /File: / {lib = $5}
+           needs && /Name: Qt_[0-9._]*PRIVATE_API/ {print lib}' |
+      sort -u
+  )
+  if ((${#_libs[@]} == 0)); then
+    error "found no Qt private API use in kwin; the readelf scan is broken"
+    return 1
+  fi
+  for _lib in "${_libs[@]}"; do
+    if ! _pkg="$(pacman -Qqo "/usr/lib/$_lib")"; then
+      error "no installed package owns /usr/lib/$_lib"
       return 1
     fi
+    _pkgs+=("$_pkg")
+  done
+  mapfile -t _pkgs < <(printf '%s\n' "${_pkgs[@]}" | sort -u)
+  for _pkg in "${_pkgs[@]}"; do
+    _ver="$(pacman -Q "$_pkg" | awk '{print $2}')"
     depends+=("$_pkg=${_ver%-*}")
+    echo "Pinning $_pkg=${_ver%-*} (Qt private API)"
   done
 
   # libkdecorations3private follows the Plasma release series: accept only

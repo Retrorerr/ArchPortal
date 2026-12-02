@@ -3,7 +3,7 @@ name: Rebuild [portal] packages for ALARM updates
 # Keeps the [portal] pacman repository (release repo-aarch64) installable on
 # Arch Linux ARM workspaces. [portal] sits above [core] and [extra], so its
 # packages pin what users get:
-#  - a pin that ALARM no longer satisfies (kwin's exact qt6-base, its Plasma
+#  - a pin that ALARM no longer satisfies (kwin's exact Qt pins, its Plasma
 #    series range on kdecoration, mesa's libLLVM.so soname) or a linked
 #    soname ALARM stopped shipping blocks `pacman -Syu` or breaks a program
 #    until the package is rebuilt; this workflow rebuilds it with the next
