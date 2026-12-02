@@ -1107,13 +1107,10 @@ def plan_bases(
         elif plan.manual:
             plan.status = "manual"
         plan.fingerprint = compute_fingerprint(plan)
+        # The fingerprint includes `hold`, so naming a held base in
+        # publish_series changes it and the build runs again.
         forced = base in force or "all" in force
-        if (
-            plan.status in ("build", "blocked", "manual")
-            and plan.issue_fingerprint == plan.fingerprint
-            and not forced
-            and not (plan.hold and base in publish_series)
-        ):
+        if plan.status in ("build", "blocked", "manual") and plan.issue_fingerprint == plan.fingerprint and not forced:
             plan.status = "known"
     return plans
 
