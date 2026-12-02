@@ -1,6 +1,7 @@
 # Maintainer: Portal / ArchPortal
 # Arch Linux ARM KWin 6.8.3 with Portal's Anland backend, null-udev guard,
 # native damage hints, idle-inhibit lease, X11 popup dismiss and QPA fallback.
+# pkgrel is a floor: CI publishes the next pkgrel above the live [portal] one.
 
 pkgname=kwin
 pkgver=6.8.3
@@ -103,11 +104,22 @@ sha256sums=(
   'SKIP'
 )
 
+# Apply an upstream cherry-pick unless the tree already contains it, so moving
+# pkgver to a release that merged it does not fail. `-f` keeps patch from
+# guessing that an unapplied patch is "reversed".
+_cherry_pick() {
+  if patch -R -f --dry-run -s -p1 -i "$1" >/dev/null 2>&1; then
+    echo "Skipping $(basename "$1"): already in $pkgname $pkgver"
+    return 0
+  fi
+  patch --batch --forward --no-backup-if-mismatch -Np1 -i "$1"
+}
+
 prepare() {
   local tree="$srcdir/$pkgname-$pkgver"
   cd "$tree"
-  patch --batch --forward --no-backup-if-mismatch -Np1 -i "$srcdir/19404161bc367b87b794361915b85a14c034ec63.patch"
-  patch --batch --forward --no-backup-if-mismatch -Np1 -i "$srcdir/47f038220448a57e3b071b9d1d70c835e7387128.patch"
+  _cherry_pick "$srcdir/19404161bc367b87b794361915b85a14c034ec63.patch"
+  _cherry_pick "$srcdir/47f038220448a57e3b071b9d1d70c835e7387128.patch"
   cp -a "$startdir/anland-backend" "$tree/src/backends/anland"
   patch --batch --forward --fuzz=0 --no-backup-if-mismatch -Np1 -i "$srcdir/kwin.patch"
 }
@@ -124,12 +136,40 @@ build() {
 }
 
 package() {
-  # Pin the exact Qt6 base upstream version that KWin's private QtGui headers
-  # were compiled against so a partial `pacman -Syu` cannot break KWin ABI.
-  local _qt6_ver
-  _qt6_ver="$(pacman -Q qt6-base | awk '{print $2}' | cut -d- -f1)"
-  if [[ -n "$_qt6_ver" ]]; then
-    depends+=("qt6-base=$_qt6_ver")
-  fi
   DESTDIR="$pkgdir" cmake --install build
+
+  # KWin links Qt's private API (Qt::GuiPrivate and Qt::CorePrivate: libkwin,
+  # the QPA plugin, buttonrebinds and the dialog/killer helpers), which has no
+  # ABI promise across Qt releases, patch releases included. Pin every Qt
+  # package that ships a linked private module to the exact version kwin was
+  # built against, so a Qt update blocks `pacman -Syu` until kwin is rebuilt
+  # instead of starting to a black desktop. Both modules live in qt6-base;
+  # Qt::WaylandClientPrivate is only used by the tests, which are not built.
+  # Re-check the *Private targets in the CMakeLists.txt files on every rebase.
+  local _pkg _ver
+  for _pkg in qt6-base; do
+    _ver="$(pacman -Q "$_pkg" | awk '{print $2}')"
+    if [[ -z $_ver ]]; then
+      error "$_pkg is not installed"
+      return 1
+    fi
+    depends+=("$_pkg=${_ver%-*}")
+  done
+
+  # libkdecorations3private follows the Plasma release series: accept only
+  # the series kwin was built against.
+  local _epoch='' _major _minor
+  _ver="$(pacman -Q kdecoration | awk '{print $2}')"
+  _ver="${_ver%-*}"
+  if [[ $_ver == *:* ]]; then
+    _epoch="${_ver%%:*}:"
+    _ver="${_ver#*:}"
+  fi
+  _major="${_ver%%.*}"
+  _minor="$(cut -d. -f2 <<<"$_ver")"
+  if ! [[ $_major =~ ^[0-9]+$ && $_minor =~ ^[0-9]+$ ]]; then
+    error "cannot read the Plasma series from kdecoration $_ver"
+    return 1
+  fi
+  depends+=("kdecoration>=$_epoch$_major.$_minor" "kdecoration<$_epoch$_major.$((_minor + 1))")
 }

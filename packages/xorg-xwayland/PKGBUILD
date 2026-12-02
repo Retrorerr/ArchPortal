@@ -1,5 +1,6 @@
 # Maintainer: Portal / ArchPortal
 # Arch Linux ARM xorg-xwayland 24.1.15 with KGSL surfaceless + Portal leak/depth-24 fixes.
+# pkgrel is a floor: CI publishes the next pkgrel above the live [portal] one.
 
 pkgname=xorg-xwayland
 pkgver=24.1.15
@@ -56,6 +57,13 @@ prepare() {
     0006-xwayland-do-not-rewait-after-copy.patch \
     0007-portal-xwayland-kgsl-frame-callback-recovery-leak.patch \
     0008-portal-xwayland-kgsl-opaque-format-for-depth-24-windows.patch; do
+    # Skip a patch a newer xwayland release already contains, so moving
+    # pkgver does not fail on it. `-f` keeps patch from guessing that an
+    # unapplied patch is "reversed".
+    if patch -R -f --dry-run -s -p1 -i "$startdir/patches/$p" >/dev/null 2>&1; then
+      echo "Skipping $p: already in xwayland $pkgver"
+      continue
+    fi
     echo "Applying $p"
     patch --batch --forward --no-backup-if-mismatch -Np1 -i "$startdir/patches/$p"
   done

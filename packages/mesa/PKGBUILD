@@ -1,5 +1,6 @@
 # Maintainer: Portal / ArchPortal
 # Mesa 27.0.0-devel (lfdevs/mesa-for-android-container) + Portal KGSL/A8xx/Turnip/VA-API fixes.
+# pkgrel is a floor: CI publishes the next pkgrel above the live [portal] one.
 
 pkgbase=mesa
 pkgname=(
@@ -132,6 +133,32 @@ _pick() {
   done
 }
 
+# Depend on the exact libLLVM soname this package links. llvm-libs provides
+# it as libLLVM.so=<major>.<minor>-64, so an LLVM update blocks `pacman -Syu`
+# until mesa is rebuilt instead of breaking the GPU drivers at runtime.
+# Pass "required" for a package that must link LLVM.
+_llvm_depends() {
+  local ver
+  ver="$(find "$pkgdir" -type f -exec readelf -d {} + 2>/dev/null |
+    sed -n 's/.*(NEEDED).*\[libLLVM\.so\.\([^]]*\)\]$/\1/p' | sort -u)"
+  if [[ -z $ver ]]; then
+    if [[ ${1-} == required ]]; then
+      error "$pkgname does not link libLLVM"
+      return 1
+    fi
+    return 0
+  fi
+  if [[ $ver == *$'\n'* ]]; then
+    error "$pkgname links several libLLVM sonames: $ver"
+    return 1
+  fi
+  if ! pacman -T "libLLVM.so=$ver-64" >/dev/null; then
+    error "no installed package provides libLLVM.so=$ver-64"
+    return 1
+  fi
+  depends+=("libLLVM.so=$ver-64")
+}
+
 package_mesa() {
   depends=(
     expat
@@ -192,6 +219,7 @@ package_mesa() {
   )
 
   install -Dm644 mesa/docs/license.rst -t "$pkgdir/usr/share/licenses/$pkgname"
+  _llvm_depends required || return 1
 }
 
 package_vulkan-freedreno() {
@@ -220,6 +248,7 @@ package_vulkan-freedreno() {
 
   mv vkfdreno/* "$pkgdir"
   install -Dm644 mesa/docs/license.rst -t "$pkgdir/usr/share/licenses/$pkgname"
+  _llvm_depends || return 1
 }
 
 package_vulkan-mesa-implicit-layers() {
@@ -230,6 +259,7 @@ package_vulkan-mesa-implicit-layers() {
 
   mv vkdevice/* "$pkgdir"
   install -Dm644 mesa/docs/license.rst -t "$pkgdir/usr/share/licenses/$pkgname"
+  _llvm_depends || return 1
 }
 
 package_vulkan-mesa-layers() {
@@ -240,4 +270,5 @@ package_vulkan-mesa-layers() {
 
   mv vklayer/* "$pkgdir"
   install -Dm644 mesa/docs/license.rst -t "$pkgdir/usr/share/licenses/$pkgname"
+  _llvm_depends || return 1
 }
