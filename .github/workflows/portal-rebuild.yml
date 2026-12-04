@@ -3,11 +3,15 @@ name: Rebuild [portal] packages for ALARM updates
 # Keeps the [portal] pacman repository (release repo-aarch64) installable on
 # Arch Linux ARM workspaces. [portal] sits above [core] and [extra], so its
 # packages pin what users get:
-#  - a pin that ALARM no longer satisfies (kwin's exact Qt pins, its Plasma
-#    series range on kdecoration, mesa's libLLVM.so soname) or a linked
-#    soname ALARM stopped shipping blocks `pacman -Syu` or breaks a program
-#    until the package is rebuilt; this workflow rebuilds it with the next
-#    pkgrel above the published one;
+#  - pacman decides whether a workspace still resolves: every run asks it, in
+#    a clean ALARM container, to install the [portal] packages and the rootfs
+#    package list. A [portal] package whose pins ALARM no longer satisfies
+#    (kwin's exact Qt, its Plasma series, the sonames it links) is rebuilt
+#    with the next pkgrel above the published one; a linked library ALARM
+#    stopped shipping is caught from the .files databases;
+#  - rebuilds use the commit the live package was built from (its
+#    pkg/<base>/<version> tag), so unpublished work on main never blocks a
+#    rebuild or ships by accident. from_main publishes main deliberately;
 #  - a newer ALARM release of kwin or xorg-xwayland is picked up by moving
 #    pkgver and rebuilding; a new release series (Plasma 6.8 -> 6.9) is built
 #    and gated but held until someone publishes it with publish_series_upgrade;
@@ -19,23 +23,23 @@ name: Rebuild [portal] packages for ALARM updates
 
 on:
   schedule:
-    # Every three hours, so a Qt, LLVM or soname update in ALARM blocks
-    # `pacman -Syu` for hours rather than days.
-    - cron: '41 */3 * * *'
+    # Hourly, so a Qt, LLVM or soname update in ALARM holds `pacman -Syu`
+    # for about as long as a rebuild takes.
+    - cron: '41 * * * *'
   workflow_dispatch:
     inputs:
       dry_run:
-        description: 'Build, stage and gate only: no commit, release change or issue'
+        description: 'Build, stage and gate only: no tag, commit, release change or issue'
         type: boolean
         default: true
-      force:
-        description: 'Package bases to rebuild regardless (comma-separated, or all)'
+      from_main:
+        description: 'Bases to build from main and publish (comma-separated, or all)'
         type: string
         default: ''
-      allow_source_changes:
-        description: 'Allow publishing packages/<base> changes made after the published build'
-        type: boolean
-        default: false
+      force:
+        description: 'Bases to rebuild from their published source regardless (comma-separated, or all)'
+        type: string
+        default: ''
       publish_series_upgrade:
         description: 'Bases whose new upstream release series may be published (e.g. kwin)'
         type: string
@@ -56,7 +60,9 @@ env:
 jobs:
   check:
     name: Compare [portal] with Arch Linux ARM
-    runs-on: ubuntu-latest
+    # Native arm64, for pacman in the ALARM container.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
     permissions:
       contents: read
       issues: read
@@ -66,23 +72,35 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          # The planner reads packages/* history for unpublished changes.
+          # The planner reads the pkg/<base>/<version> tags.
           fetch-depth: 0
+          fetch-tags: true
 
       - name: Test the planner
         run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
 
       - name: Fetch portal.db
-        run: |
-          set -euo pipefail
-          mkdir -p .cache/portal
-          curl -fsSL --retry 4 -o portal-db.key "$PORTAL_REPO/portal.db"
+        run: curl -fsSL --retry 4 -o portal-db.key "$PORTAL_REPO/portal.db"
 
       - name: Reuse downloaded [portal] packages
         uses: actions/cache@v4
         with:
           path: .cache/portal
           key: portal-packages-${{ hashFiles('portal-db.key') }}
+
+      - name: Reuse ALARM's .files databases
+        uses: actions/cache@v4
+        with:
+          path: .cache/alarm
+          key: alarm-files-${{ github.run_id }}
+          restore-keys: alarm-files-
+
+      - name: Ask pacman whether a workspace resolves
+        run: |
+          set -euo pipefail
+          mkdir -p resolve
+          docker run --rm -v "$PWD:/work:ro" -v "$PWD/resolve:/out" -e PORTAL_REPO -e ALARM_MIRROR \
+            lfdevs/archlinuxarm:base-devel bash /work/.github/scripts/resolve-in-container.sh
 
       - name: List open rebuild issues
         env:
@@ -97,26 +115,23 @@ jobs:
         id: plan
         env:
           FORCE: ${{ inputs.force }}
-          ALLOW_SOURCE_CHANGES: ${{ inputs.allow_source_changes }}
+          FROM_MAIN: ${{ inputs.from_main }}
           PUBLISH_SERIES: ${{ inputs.publish_series_upgrade }}
-          # Scheduled runs read the large .files databases only when a
-          # dependency changed version; manual runs always check sonames.
-          SONAME_CHECK: ${{ github.event_name == 'schedule' && 'auto' || 'always' }}
         run: |
           set -euo pipefail
-          args=(--force "$FORCE" --publish-series-upgrade "$PUBLISH_SERIES" --soname-check "$SONAME_CHECK")
-          if [[ "$ALLOW_SOURCE_CHANGES" == true ]]; then
-            args+=(--allow-source-changes)
-          fi
+          mkdir -p .cache/portal .cache/alarm
           python3 .github/scripts/portal_rebuild.py check \
-            --alarm "$ALARM_MIRROR" --portal "$PORTAL_REPO" --cache .cache/portal \
-            --packages-dir packages --issues-json issues.json --plan plan.json \
-            --github-output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY" "${args[@]}"
+            --alarm "$ALARM_MIRROR" --portal "$PORTAL_REPO" --cache .cache/portal --alarm-cache .cache/alarm \
+            --resolve resolve --packages-dir packages --issues-json issues.json --plan plan.json \
+            --force "$FORCE" --from-main "$FROM_MAIN" --publish-series-upgrade "$PUBLISH_SERIES" \
+            --github-output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
         with:
           name: plan
-          path: plan.json
+          path: |
+            plan.json
+            resolve/
           retention-days: 30
 
   keepalive:
@@ -147,6 +162,17 @@ jobs:
         include: ${{ fromJSON(needs.check.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Take packages/${{ matrix.base }} from ${{ matrix.source }}
+        env:
+          BASE: ${{ matrix.base }}
+          SOURCE: ${{ matrix.source }}
+        run: |
+          set -euo pipefail
+          rm -rf "packages/$BASE"
+          git checkout "$SOURCE" -- "packages/$BASE"
 
       - name: Set ${{ matrix.base }} to ${{ matrix.version }}
         env:
@@ -160,10 +186,11 @@ jobs:
       - name: Build and test in an Arch Linux ARM container
         env:
           BASE: ${{ matrix.base }}
+          SOURCE: ${{ matrix.source }}
           UPDATE_SUMS: ${{ matrix.update_sums }}
         run: |
           set -euo pipefail
-          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct "$SOURCE")"
           export SOURCE_DATE_EPOCH
           docker run --rm -v "$PWD:/work" \
             -e BASE -e UPDATE_SUMS -e ALARM_MIRROR -e SOURCE_DATE_EPOCH \
@@ -279,8 +306,6 @@ jobs:
               '
             python3 .github/scripts/portal_rebuild.py verify-db --old live --new "stage-$name" \
               --packages new --bases "$bases"
-            python3 .github/scripts/portal_rebuild.py verify --alarm "$ALARM_MIRROR" --portal live \
-              --candidates new --bases "$bases" --summary "$GITHUB_STEP_SUMMARY"
             docker run --rm -v "$PWD/stage-$name:/stage:ro" -v "$PWD:/work:ro" -e ALARM_MIRROR \
               lfdevs/archlinuxarm:base-devel bash /work/.github/scripts/gate-in-container.sh
             echo "::endgroup::"
@@ -293,34 +318,56 @@ jobs:
           path: stage-${{ steps.pick.outputs.publish == steps.pick.outputs.built && 'all' || 'publish' }}/
           retention-days: 14
 
-      - name: Commit rebased PKGBUILDs
-        if: env.DRY_RUN != 'true' && steps.pick.outputs.rebased != ''
+      # Tag the source of every package about to go live before publishing,
+      # so a published package always has its tag. A rebase commits the new
+      # PKGBUILD on top of the commit it was built from; its tag keeps that
+      # commit, which lands on main after publishing. The versions tagged here
+      # are not live yet, so a tag left by an earlier failed attempt is moved.
+      - name: Tag the sources
+        if: env.DRY_RUN != 'true' && steps.pick.outputs.publish != ''
         env:
+          MATRIX: ${{ needs.check.outputs.matrix }}
+          PUBLISH: ${{ steps.pick.outputs.publish }}
           REBASED: ${{ steps.pick.outputs.rebased }}
         run: |
           set -euo pipefail
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          moved=()
-          for base in $REBASED; do
-            cp "new/pkg-$base/PKGBUILD" "packages/$base/PKGBUILD"
-            git add "packages/$base/PKGBUILD"
-            moved+=("$base $(python3 .github/scripts/portal_rebuild.py set-version --pkgbuild "packages/$base/PKGBUILD")")
-          done
-          git diff --cached --quiet && exit 0
-          list="$(printf '%s, ' "${moved[@]}")"
-          git commit -m "Rebase ${list%, } onto the Arch Linux ARM release"
-          # Land the version bump on main before publishing, so main never
-          # lags the live repository.
-          for _ in 1 2 3; do
-            if git push origin HEAD:main; then
-              exit 0
+          source_of() { jq -r --arg b "$1" '.[] | select(.base == $b) | .source' <<<"$MATRIX"; }
+          rebase_commit=""
+          if [[ -n "$REBASED" ]]; then
+            moved=()
+            for base in $REBASED; do
+              src="$(source_of "$base")"
+              if [[ -z "$rebase_commit" ]]; then
+                git checkout -q --detach "$src"
+              elif [[ "$src" != "$(git rev-parse HEAD^)" ]]; then
+                echo "::error::the rebased bases were built from different commits"
+                exit 1
+              fi
+              cp "new/pkg-$base/PKGBUILD" "packages/$base/PKGBUILD"
+              git add "packages/$base/PKGBUILD"
+              moved+=("$base $(python3 .github/scripts/portal_rebuild.py set-version --pkgbuild "packages/$base/PKGBUILD")")
+              list="$(printf '%s, ' "${moved[@]}")"
+              if [[ -z "$rebase_commit" ]]; then
+                git commit -q -m "Rebase ${list%, } onto the Arch Linux ARM release"
+              else
+                git commit -q --amend -m "Rebase ${list%, } onto the Arch Linux ARM release"
+              fi
+              rebase_commit="$(git rev-parse HEAD)"
+            done
+          fi
+          echo "rebase_commit=$rebase_commit" >> "$GITHUB_ENV"
+          while read -r base tag; do
+            if [[ " $REBASED " == *" $base "* ]]; then
+              commit="$rebase_commit"
+            else
+              commit="$(source_of "$base")"
             fi
-            git fetch origin main
-            git rebase origin/main
-          done
-          echo "::error::could not push the rebased PKGBUILDs; nothing was published"
-          exit 1
+            git tag -f "$tag" "$commit"
+            git push -f origin "refs/tags/$tag"
+            echo "Tagged $tag at $commit"
+          done < <(python3 .github/scripts/portal_rebuild.py source-tags --packages new --bases "$PUBLISH")
 
       - name: Back up and publish
         id: publish
@@ -354,6 +401,26 @@ jobs:
           cmp after/portal.db "$stage/portal.db"
           echo "published=$PUBLISH" >> "$GITHUB_OUTPUT"
           echo "Published $PUBLISH; previous assets kept in release repo-aarch64-backup-$stamp" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Land the rebase on main
+        if: env.DRY_RUN != 'true' && env.rebase_commit != ''
+        run: |
+          set -euo pipefail
+          for _ in 1 2 3; do
+            git fetch -q origin main
+            # Usually main has not moved: fast-forward to the tagged commit.
+            if git merge-base --is-ancestor origin/main "$rebase_commit"; then
+              git push origin "$rebase_commit:refs/heads/main" && exit 0
+              continue
+            fi
+            git checkout -q --detach origin/main
+            if git cherry-pick "$rebase_commit" && git push origin HEAD:main; then
+              exit 0
+            fi
+            git cherry-pick --abort 2>/dev/null || true
+          done
+          echo "::error::the rebase is published and tagged, but could not land on main; merge commit $rebase_commit into main"
+          exit 1
 
   report:
     name: Update issues

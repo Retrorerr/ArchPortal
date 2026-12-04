@@ -142,6 +142,10 @@ jobs:
       group: archportal-repo-aarch64
       cancel-in-progress: false
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - name: Download newly built packages
         if: ${{ needs.select.outputs.should_build == 'true' }}
         uses: actions/download-artifact@v4
@@ -232,3 +236,23 @@ jobs:
             done
             gh release upload repo-aarch64 --clobber repo-final/*
           fi
+
+      # The scheduled rebuild builds a live package again from the commit
+      # its pkg/<base>/<version> tag names.
+      - name: Tag the sources of the published packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SOURCE_RUN: ${{ needs.select.outputs.source_run }}
+        run: |
+          set -euo pipefail
+          command -v zstd >/dev/null || { sudo apt-get update && sudo apt-get install -y zstd; }
+          commit="$GITHUB_SHA"
+          if [[ -n "$SOURCE_RUN" ]]; then
+            commit="$(gh run view "$SOURCE_RUN" --json headSha -q .headSha)"
+          fi
+          while read -r base tag; do
+            git tag -f "$tag" "$commit"
+            git push -f origin "refs/tags/$tag"
+            echo "Tagged $tag ($base) at $commit"
+          done < <(python3 .github/scripts/portal_rebuild.py source-tags --packages repo-stage)
