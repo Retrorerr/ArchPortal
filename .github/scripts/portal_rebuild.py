@@ -2,21 +2,25 @@
 """Keep the [portal] pacman repository installable on Arch Linux ARM.
 
 Every [portal] package is built against one snapshot of Arch Linux ARM
-(ALARM). Its exact pins (kwin's qt6-base=, mesa's libLLVM.so=) and the
-sonames its ELF files link stop matching when ALARM moves on, and then
-`pacman -Syu` on an Arch workspace fails, or a program stops starting, until
-the package is rebuilt. Because [portal] sits above [core] and [extra], a
-newer ALARM release of the same package never reaches users either until the
-[portal] package is rebased onto it.
+(ALARM). Its exact pins (kwin's Qt and Plasma series, the sonames it links)
+stop matching when ALARM moves on, and then `pacman -Syu` on an Arch workspace
+fails until the package is rebuilt. Because [portal] sits above [core] and
+[extra], a newer ALARM release of the same package never reaches users either
+until the [portal] package is rebased onto it.
+
+pacman itself decides whether a workspace still resolves
+(resolve-in-container.sh); this script reads its answer, checks the linked
+libraries that have no versioned provide, compares versions with ALARM and
+plans what to build. Automatic rebuilds build the commit the live package
+came from (its pkg/<base>/<version> tag), never unpublished work on main.
 
 Subcommands:
   check        decide, per package base, whether to rebuild, rebase or ask
                for attention, and write the build plan
-  verify       check freshly built packages against current ALARM before
-               they are published
-  set-version  set pkgver/pkgrel in a PKGBUILD
+  set-version  set pkgver/pkgrel in a PKGBUILD (or print its version)
   pkgrel       print the pkgrel a build must use to supersede the published
                package (used by the manual Build ArchPortal Packages workflow)
+  source-tags  print the pkg/<base>/<version> tag for built packages
   stage        assemble the next repository from the live assets and new
                packages
   verify-db    check a regenerated portal.db against the live one
@@ -30,7 +34,6 @@ from __future__ import annotations
 
 import argparse
 import bz2
-import datetime
 import gzip
 import hashlib
 import io
@@ -67,13 +70,6 @@ MANUAL_REBASE_HINT = {
 }
 ISSUE_TITLE = "[portal] {base}: automatic rebuild needs attention"
 FINGERPRINT_RE = re.compile(r"<!-- portal-rebuild fingerprint=([0-9a-f]+) -->")
-# Lines a version bump changes; commits that only touch these are not
-# "unpublished source changes".
-BOOKKEEPING_RE = re.compile(
-    r"^[+-](?:(?:pkgver|pkgrel|epoch)=.*"
-    r"|\s*(?:sha256sums|sha512sums|b2sums|md5sums)=\(.*"
-    r"|\s*'?(?:[0-9a-f]{32,128}|SKIP)'?\)?\s*)$"
-)
 EXIT_OK = 0
 EXIT_FAIL = 1
 EXIT_ERROR = 2
@@ -215,24 +211,6 @@ def parse_dep(text: str) -> Dep:
     if not m:
         raise CheckError(f"cannot parse dependency {text!r}")
     return Dep(m.group(1), m.group(2), m.group(3))
-
-
-def parse_deps_lenient(texts: list[str]) -> list[Dep]:
-    """Parse another package's dependency list, skipping malformed entries."""
-    out = []
-    for text in texts:
-        try:
-            out.append(parse_dep(text))
-        except CheckError:
-            continue
-    return out
-
-
-def version_matches(version: str, dep: Dep) -> bool:
-    if dep.op is None:
-        return True
-    c = vercmp(version, dep.version or "")
-    return {"=": c == 0, ">=": c >= 0, "<=": c <= 0, ">": c > 0, "<": c < 0}[dep.op]
 
 
 # --------------------------------------------------------------------------
@@ -468,23 +446,6 @@ class Package:
     files: list[str]
     needed: dict[str, list[str]] = field(default_factory=dict)  # soname -> ELF paths
 
-    def as_repo_pkg(self) -> RepoPkg:
-        return RepoPkg(
-            self.name,
-            self.version,
-            "portal",
-            {
-                "BASE": [self.base],
-                "DEPENDS": list(self.depends),
-                "MAKEDEPENDS": list(self.makedepends),
-                "PROVIDES": list(self.provides),
-                "CONFLICTS": list(self.conflicts),
-                "BUILDDATE": [str(self.builddate)],
-            },
-            list(self.files),
-        )
-
-
 def read_package(path: Path) -> Package:
     tf = open_tar(path)
     pkginfo: dict[str, list[str]] | None = None
@@ -600,11 +561,6 @@ class Source:
         raise NotFound(f"{self.spec}: none of {', '.join(names)} found")
 
 
-def alarm_db(source: Source, repo: str, kind: str) -> dict[str, RepoPkg]:
-    name = f"{repo}/{repo}.{kind}" if source.remote else f"{repo}.{kind}"
-    return read_db(source.get(name), repo)
-
-
 def portal_db(source: Source, kind: str) -> dict[str, RepoPkg]:
     return read_db(source.get(f"portal.{kind}", f"portal.{kind}.tar.gz"), "portal")
 
@@ -620,52 +576,6 @@ def fetch_published(source: Source, entry: RepoPkg) -> Package:
     if (pkg.name, pkg.version) != (entry.name, entry.version):
         raise CheckError(f"{entry.filename} is {pkg.name} {pkg.version}, portal.db says {entry.name} {entry.version}")
     return pkg
-
-
-# --------------------------------------------------------------------------
-# Repository view
-
-
-class Repos:
-    """Repositories in pacman.conf order; the first repo with a name wins."""
-
-    def __init__(self, repos: list[tuple[str, dict[str, RepoPkg]]]):
-        self.winners: dict[str, RepoPkg] = {}
-        for _, pkgs in repos:
-            for name, pkg in pkgs.items():
-                self.winners.setdefault(name, pkg)
-        self._provides: dict[str, list[tuple[RepoPkg, str | None]]] = {}
-        for pkg in self.winners.values():
-            for d in parse_deps_lenient(pkg.provides):
-                self._provides.setdefault(d.name, []).append((pkg, d.version if d.op == "=" else None))
-
-    def get(self, name: str) -> RepoPkg | None:
-        return self.winners.get(name)
-
-    def providers(self, name: str) -> list[RepoPkg]:
-        return [p for p, _ in self._provides.get(name, [])]
-
-    def resolve(self, dep: Dep) -> tuple[RepoPkg | None, bool]:
-        """Return (package that would provide `dep` after -Syu, satisfied?)."""
-        pkg = self.winners.get(dep.name)
-        if pkg is not None:
-            return pkg, version_matches(pkg.version, dep)
-        cands = self._provides.get(dep.name, [])
-        for prov_pkg, prov_ver in cands:
-            if dep.op is None or (prov_ver is not None and version_matches(prov_ver, dep)):
-                return prov_pkg, True
-        return (cands[0][0], False) if cands else (None, False)
-
-    def closure(self, deps: list[str]) -> set[str]:
-        seen: set[str] = set()
-        todo = parse_deps_lenient(deps)
-        while todo:
-            pkg, _ = self.resolve(todo.pop())
-            if pkg is None or pkg.name in seen:
-                continue
-            seen.add(pkg.name)
-            todo.extend(parse_deps_lenient(pkg.depends))
-        return seen
 
 
 # --------------------------------------------------------------------------
@@ -686,18 +596,22 @@ class PkgbuildVersion:
         return upstream_version(self.full())
 
 
-def read_pkgbuild(path: Path) -> PkgbuildVersion:
+def parse_pkgbuild(text: str, where: str) -> PkgbuildVersion:
     values: dict[str, str] = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in text.splitlines():
         m = re.match(r"^(pkgver|pkgrel|epoch)=(.*)$", line.strip())
         if m:
             values[m.group(1)] = m.group(2).strip().strip("'\"")
     for key in ("pkgver", "pkgrel"):
         if key not in values:
-            raise CheckError(f"{path}: no {key}=")
+            raise CheckError(f"{where}: no {key}=")
         if "$" in values[key] or "`" in values[key]:
-            raise CheckError(f"{path}: {key} is not a literal")
+            raise CheckError(f"{where}: {key} is not a literal")
     return PkgbuildVersion(values.get("epoch"), values["pkgver"], values["pkgrel"])
+
+
+def read_pkgbuild(path: Path) -> PkgbuildVersion:
+    return parse_pkgbuild(path.read_text(encoding="utf-8"), str(path))
 
 
 def set_pkgbuild_version(path: Path, pkgver: str | None, pkgrel: str | None) -> None:
@@ -748,7 +662,11 @@ def target_pkgrel(pkgbuild: PkgbuildVersion, live: str | None) -> tuple[str, str
 
 
 # --------------------------------------------------------------------------
-# Source changes since the published build
+# Published sources
+#
+# Publishing tags the commit a package was built from as
+# pkg/<base>/<version>. An automatic rebuild builds that commit again, so
+# work in progress on main never blocks a rebuild and never ships by accident.
 
 
 def git(cwd: Path, *args: str) -> str:
@@ -758,183 +676,204 @@ def git(cwd: Path, *args: str) -> str:
     return proc.stdout
 
 
-def source_changes(pkg_dir: Path, since: int) -> list[str]:
-    """Commits touching pkg_dir after `since` that change more than versions."""
-    if git(pkg_dir, "rev-parse", "--is-shallow-repository").strip() == "true":
-        raise CheckError("the checkout is shallow; fetch full history to check for unpublished changes")
-    out: list[str] = []
-    for line in git(pkg_dir, "log", "--no-merges", "--format=%H%x09%ct%x09%s", "--", ".").splitlines():
-        sha, ct, subject = line.split("\t", 2)
-        if int(ct) <= since:
+def git_maybe(cwd: Path, *args: str) -> str | None:
+    proc = subprocess.run(["git", *args], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    return proc.stdout.strip() if proc.returncode == 0 else None
+
+
+def source_tag(base: str, version: str) -> str:
+    # ":" (an epoch) is not allowed in a git ref.
+    return f"pkg/{base}/{version.replace(':', '_')}"
+
+
+def tag_commit(packages_dir: Path, tag: str) -> str | None:
+    return git_maybe(packages_dir, "rev-parse", "--verify", "-q", f"refs/tags/{tag}^{{commit}}")
+
+
+def base_tree(packages_dir: Path, rev: str, base: str) -> str | None:
+    """The tree of packages/<base> at `rev` (paths are relative to packages_dir)."""
+    return git_maybe(packages_dir, "rev-parse", "--verify", "-q", f"{rev}:./{base}")
+
+
+def pkgbuild_at(packages_dir: Path, rev: str, base: str) -> PkgbuildVersion:
+    text = git(packages_dir, "show", f"{rev}:./{base}/PKGBUILD")
+    return parse_pkgbuild(text, f"{rev[:10]}:packages/{base}/PKGBUILD")
+
+
+# --------------------------------------------------------------------------
+# pacman's verdict
+#
+# resolve-in-container.sh asks pacman to resolve every [portal] package plus
+# the rootfs package list, with [portal] above ALARM and without it. pacman is
+# the authority on whether `pacman -Syu` works; this only reads its answer.
+
+UNSAT_RE = re.compile(r"unable to satisfy dependency '([^']+)' required by (\S+)")
+CONFLICT_RE = re.compile(r"^:: (\S+) and (\S+) are in conflict")
+SKIP_LINES = ("error: failed to prepare transaction",)
+
+
+@dataclass
+class Resolution:
+    ok: bool
+    alarm_ok: bool
+    unsatisfied: list[tuple[str, str]]  # (dependency, required by)
+    conflicts: list[tuple[str, str]]
+    errors: list[str]
+    alarm_errors: list[str]
+
+
+def read_resolution(directory: Path) -> Resolution:
+    def part(name: str) -> tuple[int, list[str]]:
+        log, code = directory / f"{name}.log", directory / f"{name}.exit"
+        if not log.is_file() or not code.is_file():
+            raise CheckError(f"{directory}: pacman left no {name} result")
+        return int(code.read_text().strip()), log.read_text(encoding="utf-8", errors="replace").splitlines()
+
+    def problems(lines: list[str]) -> list[str]:
+        return [ln for ln in lines if ln.startswith(("error:", ":: ")) and not ln.startswith(SKIP_LINES)]
+
+    rc, lines = part("with-portal")
+    arc, alines = part("alarm-only")
+    unsat: list[tuple[str, str]] = []
+    conflicts: list[tuple[str, str]] = []
+    for ln in lines:
+        m = UNSAT_RE.search(ln)
+        if m and (m.group(1), m.group(2)) not in unsat:
+            unsat.append((m.group(1), m.group(2)))
+        m = CONFLICT_RE.match(ln)
+        if m and (m.group(1), m.group(2)) not in conflicts:
+            conflicts.append((m.group(1), m.group(2)))
+    errors = [ln for ln in problems(lines) if not UNSAT_RE.search(ln) and not CONFLICT_RE.match(ln)]
+    if rc != 0 and not (unsat or conflicts or errors):
+        errors = lines[-5:] or [f"pacman exited {rc} without output"]
+    return Resolution(rc == 0, arc == 0, unsat, conflicts, errors, problems(alines)[:10])
+
+
+def pkg_ref_name(ref: str) -> str:
+    """`name-[epoch:]pkgver-pkgrel` -> name; a bare name stays as it is."""
+    parts = ref.rsplit("-", 2)
+    return parts[0] if len(parts) == 3 and parts[1][:1].isdigit() else ref
+
+
+@dataclass
+class ResolutionFindings:
+    rebuild: dict[str, list[str]] = field(default_factory=dict)  # base -> reasons
+    reverse: dict[str, list[str]] = field(default_factory=dict)  # base -> ALARM packages that need another version
+    attention: list[str] = field(default_factory=list)  # not attributable to one base
+    warnings: list[str] = field(default_factory=list)
+
+
+def resolution_findings(res: Resolution, portal: dict[str, RepoPkg]) -> ResolutionFindings:
+    out = ResolutionFindings()
+    if res.ok:
+        return out
+    owner: dict[str, RepoPkg] = dict(portal)
+    for pkg in portal.values():
+        for text in pkg.provides:
+            try:
+                owner.setdefault(parse_dep(text).name, pkg)
+            except CheckError:
+                continue
+    failing = {req for _, req in res.unsatisfied if req in portal}
+    for dep, req in res.unsatisfied:
+        if req in portal:
+            out.rebuild.setdefault(portal[req].base, []).append(
+                f"pacman: {req} needs {dep}, which ALARM no longer provides"
+            )
             continue
-        diff = git(pkg_dir, "show", "--format=", "--no-color", "--no-ext-diff", "-U0", sha, "--", ".")
-        changed = [ln for ln in diff.splitlines() if ln[:1] in "+-" and not ln.startswith(("+++", "---"))]
-        if changed and all(BOOKKEEPING_RE.match(ln) for ln in changed):
+        try:
+            d = parse_dep(dep)
+        except CheckError:
             continue
-        out.append(f"{sha[:10]} {subject}")
+        target = owner.get(d.name)
+        # An unversioned need of a [portal] package that fails itself is
+        # pacman following the failure up the tree, not a problem of its own.
+        if target is not None and d.op is not None and target.name not in failing:
+            out.reverse.setdefault(target.base, []).append(
+                f"pacman: {req} [ALARM] needs {dep}; [portal] has {target.name} {target.version}"
+            )
+    for a, b in res.conflicts:
+        for ref in (a, b):
+            name = pkg_ref_name(ref)
+            if name in portal:
+                out.reverse.setdefault(portal[name].base, []).append(f"pacman: {a} and {b} are in conflict")
+    if out.rebuild or out.reverse:
+        return out
+    detail = [f"{req} needs {dep}" for dep, req in res.unsatisfied[:10]]
+    detail += [f"{a} and {b} are in conflict" for a, b in res.conflicts[:10]] + res.errors[:10]
+    if res.alarm_ok:
+        out.attention.append(
+            "pacman cannot install an Arch workspace with [portal], but can without it: " + "; ".join(detail)
+        )
+    else:
+        out.warnings.append(
+            "pacman cannot resolve the workspace package list from ALARM alone either, so this is not "
+            "caused by [portal]: " + "; ".join(res.alarm_errors[:5] or detail)
+        )
     return out
 
 
 # --------------------------------------------------------------------------
-# Analysis
+# Linked libraries
+#
+# Libraries with a versioned soname provide (libinput.so=10-64) are
+# dependencies of the [portal] packages, so pacman catches those. This is the
+# backstop for the others: every DT_NEEDED soname must still be shipped in
+# /usr/lib by some package.
 
 
-@dataclass
-class Findings:
-    rebuild: list[str] = field(default_factory=list)
-    attention: list[str] = field(default_factory=list)
-    warnings: list[str] = field(default_factory=list)
-    pins: list[str] = field(default_factory=list)
-    soname_check: str = "not run"
-
-
-def portal_view(portal: dict[str, RepoPkg], candidates: list[Package]) -> dict[str, RepoPkg]:
-    """portal.db with every base that has candidates replaced by them."""
-    bases = {c.base for c in candidates}
-    view = {n: p for n, p in portal.items() if p.base not in bases}
-    for c in candidates:
-        view[c.name] = c.as_repo_pkg()
-    return view
-
-
-def analyze(
-    packages: list[Package],
-    view: dict[str, RepoPkg],
-    alarm: dict[str, dict[str, RepoPkg]],
-    load_files,
-    soname_mode: str,
-) -> dict[str, Findings]:
-    """Check `packages` (published or freshly built) against the repos."""
-    repos = Repos([("portal", view)] + [(r, alarm[r]) for r in ALARM_REPOS])
-    alarm_only = Repos([(r, alarm[r]) for r in ALARM_REPOS])
-    # Versioned dependencies and conflicts on any name, from every package.
-    reverse: dict[str, list[tuple[str, RepoPkg, Dep]]] = {}
-    for other in repos.winners.values():
-        for kind, deps in (("depends", other.depends), ("conflicts", other.conflicts)):
-            for dep in parse_deps_lenient(deps):
-                if dep.op is not None:
-                    reverse.setdefault(dep.name, []).append((kind, other, dep))
-    results: dict[str, Findings] = {}
-    run_sonames: list[str] = []
-    for pkg in packages:
-        f = results.setdefault(pkg.name, Findings())
-        # 1. The package's own dependencies after `pacman -Syu`.
-        for text in pkg.depends:
-            dep = parse_dep(text)
-            prov, ok = repos.resolve(dep)
-            if prov is None:
-                f.attention.append(f"{pkg.name}: dependency {dep} is not provided by [portal], [core] or [extra]")
+def build_inputs(pkgs: list[Package], alarm: dict[str, dict[str, RepoPkg]]) -> list[str]:
+    """ALARM's current versions of what `pkgs` depend on and build with."""
+    by_name: dict[str, RepoPkg] = {}
+    provided: dict[str, RepoPkg] = {}
+    for repo in ALARM_REPOS:
+        for name, pkg in alarm[repo].items():
+            by_name.setdefault(name, pkg)
+            for text in pkg.provides:
+                try:
+                    provided.setdefault(parse_dep(text).name, pkg)
+                except CheckError:
+                    continue
+    out: set[str] = set()
+    for pkg in pkgs:
+        for text in pkg.depends + pkg.makedepends:
+            try:
+                name = parse_dep(text).name
+            except CheckError:
                 continue
-            if dep.op is not None:
-                f.pins.append(f"`{dep}`: {prov.name} {prov.version} [{prov.repo}] {'ok' if ok else 'BROKEN'}")
-            if not ok:
-                f.rebuild.append(f"{pkg.name}: {dep} is not satisfied by {prov.name} {prov.version} [{prov.repo}]")
-        # 2. Packages that need a different version of this one.
-        for kind, other, dep in reverse.get(pkg.name, []):
-            if other.name == pkg.name:
-                continue
-            if kind == "depends" and not version_matches(pkg.version, dep):
-                f.attention.append(f"{other.name} [{other.repo}] depends on {dep}; [portal] has {pkg.version}")
-            if kind == "conflicts" and version_matches(pkg.version, dep):
-                f.attention.append(f"{other.name} [{other.repo}] conflicts with {dep}")
-        # 3. Linked libraries can only change when a dependency changes
-        #    version, so the large .files databases are read only then.
-        changed = build_input_changes(pkg, alarm_only, view)
-        if soname_mode == "always" or (soname_mode == "auto" and changed and pkg.needed):
-            run_sonames.append(pkg.name)
-            why = "always" if soname_mode == "always" else "changed: " + ", ".join(changed[:4])
-            if soname_mode != "always" and len(changed) > 4:
-                why += f" and {len(changed) - 4} more"
-            f.soname_check = f"ran ({why})"
-        elif not pkg.needed:
-            f.soname_check = "no dynamic ELF files"
-        elif soname_mode == "never":
-            f.soname_check = "disabled"
-        else:
-            f.soname_check = "skipped (no dependency changed since the build)"
-    if run_sonames:
-        files = load_files()
-        check_sonames([p for p in packages if p.name in run_sonames], repos, view, files, results)
-    return results
+            found = by_name.get(name) or provided.get(name)
+            if found is not None:
+                out.add(f"{found.name}={found.version}")
+    return sorted(out)
 
 
-def build_input_changes(pkg: Package, alarm_only: Repos, view: dict[str, RepoPkg]) -> list[str]:
-    """Runtime dependencies whose ALARM version differs from the build's.
-
-    Compares with ALARM, which is what the build container saw, even for
-    names [portal] overrides. Split siblings (built in the same run) are
-    skipped, and a virtual dependency follows the provider the build had.
-    """
-    siblings = {n for n, p in view.items() if p.base == pkg.base}
-    changed = []
-    seen: set[str] = set()
-    for dep in parse_deps_lenient(pkg.depends):
-        if dep.name in siblings:
-            continue
-        if dep.name in pkg.installed:
-            name = dep.name
-        else:
-            name = next((p.name for p in alarm_only.providers(dep.name) if p.name in pkg.installed), None)
-            if name is None:
-                if alarm_only.get(dep.name) is not None or alarm_only.providers(dep.name):
-                    changed.append(f"{dep.name} was not installed for the build")
-                continue
-        if name in seen:
-            continue
-        seen.add(name)
-        now = alarm_only.get(name)
-        if now is None:
-            changed.append(f"{name} left ALARM")
-        elif now.version != pkg.installed[name]:
-            changed.append(f"{name} {pkg.installed[name]} -> {now.version}")
-    return changed
-
-
-def check_sonames(
-    packages: list[Package],
-    repos: Repos,
-    view: dict[str, RepoPkg],
-    files: dict[str, dict[str, RepoPkg]],
-    results: dict[str, Findings],
-) -> None:
-    """Every DT_NEEDED soname must be shipped in /usr/lib by the package's
-    dependency closure.
-
-    The file index comes from the .files databases on their own (they are
-    fetched separately from the .db and may be a sync newer), so package
-    names are compared, not versions.
-    """
-    portal_files = {n: p for n, p in files.get("portal", {}).items() if n in view and view[n].files is None}
-    for name, pkg in view.items():
-        if pkg.files is not None:
-            portal_files[name] = pkg
-    file_repos = Repos([("portal", portal_files)] + [(r, files[r]) for r in ALARM_REPOS])
-    lib_files: dict[str, set[str]] = {}
-    for name, pkg in file_repos.winners.items():
-        for path in pkg.files or []:
-            if path.startswith("usr/lib/") and "/" not in path[8:] and path[8:]:
-                lib_files.setdefault(path[8:], set()).add(name)
-    if not lib_files:
+def check_sonames(packages: list[Package], files: dict[str, dict[str, RepoPkg]]) -> dict[str, list[str]]:
+    shipped: set[str] = set()
+    for repo in files.values():
+        for pkg in repo.values():
+            for path in pkg.files or []:
+                if path.startswith("usr/lib/") and "/" not in path[8:] and path[8:]:
+                    shipped.add(path[8:])
+    if not shipped:
         raise CheckError("the .files databases list no libraries")
     for pkg in packages:
-        closure = repos.closure(pkg.depends) | {pkg.name}
-        f = results[pkg.name]
+        for path in pkg.files:
+            if path.startswith("usr/lib/") and "/" not in path[8:]:
+                shipped.add(path[8:])
+    out: dict[str, list[str]] = {}
+    for pkg in packages:
         for soname, users in sorted(pkg.needed.items()):
-            providers = lib_files.get(soname, set())
-            if providers & closure:
+            if soname in shipped:
                 continue
             where = users[0] if len(users) == 1 else f"{users[0]} and {len(users) - 1} more"
-            if providers:
-                f.attention.append(
-                    f"{pkg.name}: {soname} (needed by {where}) is now in {', '.join(sorted(providers))}, "
-                    "which it does not depend on"
-                )
-            else:
-                f.rebuild.append(f"{pkg.name}: {soname} (needed by {where}) is no longer shipped")
+            out.setdefault(pkg.name, []).append(f"{pkg.name}: {soname} (needed by {where}) is no longer shipped")
+    return out
 
 
 # --------------------------------------------------------------------------
 # Planning
+
+REPOSITORY = "repository"  # the plan entry for problems no single base owns
 
 
 @dataclass
@@ -945,6 +884,8 @@ class BasePlan:
     packages: list[str] = field(default_factory=list)
     alarm: str | None = None
     action: str = "none"  # none, rebuild, rebase
+    source: str | None = None  # commit to build
+    source_ref: str | None = None  # where it came from (a pkg/ tag or main)
     target_pkgver: str | None = None
     target_pkgrel: str | None = None
     target_version: str | None = None
@@ -955,10 +896,7 @@ class BasePlan:
     attention: list[str] = field(default_factory=list)
     manual: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
-    pins: list[str] = field(default_factory=list)
-    soname_check: list[str] = field(default_factory=list)
-    source_changes: list[str] = field(default_factory=list)
-    inputs: list[str] = field(default_factory=list)
+    inputs: list[str] = field(default_factory=list)  # ALARM versions it builds against
     fingerprint: str = ""
     issue: int | None = None
     issue_fingerprint: str | None = None
@@ -978,7 +916,7 @@ def compute_fingerprint(plan: BasePlan) -> str:
         "rebuild": sorted(plan.rebuild),
         "attention": sorted(plan.attention),
         "manual": sorted(plan.manual),
-        # A failed build is retried once anything it builds against moves.
+        # A failed build is retried once what it builds against moves.
         "inputs": sorted(plan.inputs) if plan.status == "build" else [],
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
@@ -1003,51 +941,85 @@ def known_issues(path: str | None) -> dict[str, tuple[int, str | None]]:
     return out
 
 
+def settle(plan: BasePlan, issues: dict[str, tuple[int, str | None]], forced: bool) -> None:
+    """Set status and fingerprint; a problem already reported unchanged is "known"."""
+    if plan.status != "unpublished":
+        if plan.attention:
+            plan.status = "blocked"
+        elif plan.action != "none":
+            plan.status = "build"
+        elif plan.manual:
+            plan.status = "manual"
+    if plan.base in issues:
+        plan.issue, plan.issue_fingerprint = issues[plan.base]
+    plan.fingerprint = compute_fingerprint(plan)
+    # The fingerprint includes `hold`, so naming a held base in
+    # publish_series changes it and the build runs again.
+    if plan.status in ("build", "blocked", "manual") and plan.issue_fingerprint == plan.fingerprint and not forced:
+        plan.status = "known"
+
+
+def choose_source(plan: BasePlan, packages_dir: Path, from_main: bool) -> None:
+    """Pick the commit to build: the published package's tag, or main."""
+    head = git(packages_dir, "rev-parse", "HEAD").strip()
+    if from_main:
+        plan.source, plan.source_ref = head, "main"
+        return
+    tag = source_tag(plan.base, plan.published or "")
+    commit = tag_commit(packages_dir, tag)
+    if commit is None:
+        plan.attention.append(
+            f"No {tag} tag records which commit the live {plan.base} was built from. Publish "
+            f"packages/{plan.base} once with from_main={plan.base}; later rebuilds use its tag."
+        )
+        return
+    if plan.action == "rebase":
+        # A rebase moves pkgver on main, so main must hold what is live.
+        if base_tree(packages_dir, "HEAD", plan.base) != base_tree(packages_dir, commit, plan.base):
+            plan.attention.append(
+                f"packages/{plan.base} on main differs from {tag}, the source of the live package, so "
+                f"a rebase would ship unpublished changes. Publish them with from_main={plan.base}, "
+                "which rebases as well."
+            )
+            return
+        plan.source, plan.source_ref = head, f"main (same packages/{plan.base} as {tag})"
+        return
+    plan.source, plan.source_ref = commit, tag
+
+
 def plan_bases(
     packages_dir: Path,
-    portal: dict[str, RepoPkg],
     published: dict[str, list[Package]],
-    findings: dict[str, Findings],
+    rebuild_reasons: dict[str, list[str]],
+    reverse: dict[str, list[str]],
+    inputs: dict[str, list[str]],
     alarm: dict[str, dict[str, RepoPkg]],
     force: set[str],
-    allow_source_changes: bool,
+    from_main: set[str],
     publish_series: set[str],
     issues: dict[str, tuple[int, str | None]],
 ) -> list[BasePlan]:
-    alarm_only = Repos([(r, alarm[r]) for r in ALARM_REPOS])
     plans = []
-    bases = sorted(p.parent.name for p in packages_dir.glob("*/PKGBUILD"))
-    for base in bases:
+    for base in sorted(p.parent.name for p in packages_dir.glob("*/PKGBUILD")):
         plan = BasePlan(base)
         plans.append(plan)
-        if base in issues:
-            plan.issue, plan.issue_fingerprint = issues[base]
+        explicit = base in from_main or "all" in from_main
+        forced = explicit or base in force or "all" in force
         pkgs = published.get(base, [])
-        if not pkgs:
+        if pkgs:
+            plan.packages = sorted(p.name for p in pkgs)
+            plan.published = pkgs[0].version
+        elif not explicit:
             plan.status = "unpublished"
             plan.warnings.append(f"{base} is not in the [portal] database")
+            settle(plan, issues, forced)
             continue
-        plan.packages = sorted(p.name for p in pkgs)
-        plan.published = pkgs[0].version
-        for pkg in pkgs:
-            f = findings[pkg.name]
-            plan.rebuild += f.rebuild
-            plan.attention += f.attention
-            plan.warnings += f.warnings
-            plan.pins += [f"{pkg.name} {pin}" for pin in f.pins]
-            plan.soname_check.append(f"{pkg.name}: {f.soname_check}")
-        inputs: set[str] = set()
-        for pkg in pkgs:
-            for dep in parse_deps_lenient(pkg.depends + pkg.makedepends):
-                prov, _ = alarm_only.resolve(dep)
-                if prov is not None:
-                    inputs.add(f"{prov.name}={prov.version}")
-        plan.inputs = sorted(inputs)
+        plan.rebuild += rebuild_reasons.get(base, [])
+        plan.inputs = inputs.get(base, [])
 
-        pkgbuild = read_pkgbuild(packages_dir / base / "PKGBUILD")
         # ALARM's own release of this base.
-        upstream = alarm_only.get(base)
-        if upstream is not None:
+        upstream = next((alarm[r][base] for r in ALARM_REPOS if base in alarm[r]), None)
+        if upstream is not None and plan.published:
             plan.alarm = upstream.version
             ours = plan.published
             if parse_evr(upstream.version)[0] != parse_evr(ours)[0]:
@@ -1063,64 +1035,32 @@ def plan_bases(
                 else:
                     hint = MANUAL_REBASE_HINT.get(base, "rebase the PKGBUILD by hand")
                     plan.manual.append(f"ALARM moved {base} to {upstream.version}; [portal] has {ours} ({hint})")
-        if plan.action == "none" and (plan.rebuild or base in force or "all" in force):
+        # ALARM packages that need another version: a rebase may be the fix.
+        if plan.action == "rebase":
+            plan.rebuild += reverse.get(base, [])
+        else:
+            plan.attention += reverse.get(base, [])
+        if plan.action == "none" and (plan.rebuild or forced):
             plan.action = "rebuild"
             if not plan.rebuild:
-                plan.rebuild.append("forced by the workflow input")
+                plan.rebuild.append(f"publishing packages/{base} from main" if explicit else "forced by the workflow input")
 
         if plan.action != "none":
-            ours_up = upstream_version(plan.published)
-            pb_up = pkgbuild.upstream()
-            if plan.action == "rebase":
-                if vercmp(pb_up, upstream_version(pkgbuild.full(pkgver=plan.target_pkgver))) == 0:
-                    plan.target_pkgver = None  # PKGBUILD is already there
-                    plan.target_pkgrel, plan.pkgrel_reason = target_pkgrel(pkgbuild, plan.published)
-                elif vercmp(pb_up, ours_up) != 0 and not allow_source_changes:
-                    plan.attention.append(
-                        f"packages/{base} is at {pkgbuild.full()}, neither the published {plan.published} "
-                        f"nor ALARM's {plan.alarm}"
-                    )
-                else:
+            choose_source(plan, packages_dir, explicit)
+        if plan.source:
+            pkgbuild = pkgbuild_at(packages_dir, plan.source, base)
+            try:
+                if plan.action == "rebase" and pkgbuild.pkgver != plan.target_pkgver:
                     plan.target_pkgrel, plan.pkgrel_reason = "1", f"rebased from {plan.published}"
                     plan.update_sums = True
-            else:
-                if vercmp(pb_up, ours_up) != 0 and not allow_source_changes:
-                    plan.attention.append(
-                        f"packages/{base} is at {pkgbuild.full()} but [portal] has {plan.published}; "
-                        "publish it with Build ArchPortal Packages or rerun with allow_source_changes"
-                    )
                 else:
+                    plan.target_pkgver = None  # the PKGBUILD is already there
                     plan.target_pkgrel, plan.pkgrel_reason = target_pkgrel(pkgbuild, plan.published)
-            plan.target_version = pkgbuild.full(plan.target_pkgrel, plan.target_pkgver)
-            plan.source_changes = source_changes(packages_dir / base, min(p.builddate for p in pkgs))
-            if plan.source_changes and not allow_source_changes:
-                plan.attention.append(
-                    f"packages/{base} changed after the published build, and an automatic rebuild would ship "
-                    "those changes. Publish them deliberately (Build ArchPortal Packages, or this workflow "
-                    "with allow_source_changes)"
-                )
-
-        if plan.attention:
-            plan.status = "blocked"
-        elif plan.action != "none":
-            plan.status = "build"
-        elif plan.manual:
-            plan.status = "manual"
-        plan.fingerprint = compute_fingerprint(plan)
-        # The fingerprint includes `hold`, so naming a held base in
-        # publish_series changes it and the build runs again.
-        forced = base in force or "all" in force
-        if plan.status in ("build", "blocked", "manual") and plan.issue_fingerprint == plan.fingerprint and not forced:
-            plan.status = "known"
+                plan.target_version = pkgbuild.full(plan.target_pkgrel, plan.target_pkgver)
+            except CheckError as exc:
+                plan.attention.append(str(exc))
+        settle(plan, issues, forced)
     return plans
-
-
-# --------------------------------------------------------------------------
-# Output
-
-
-def fmt_date(ts: int) -> str:
-    return datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
 
 STATUS_TEXT = {
@@ -1147,14 +1087,13 @@ def render_plan(plans: list[BasePlan]) -> str:
     lines.append("")
     for p in plans:
         detail = []
+        if p.source:
+            detail.append(f"Source: {p.source_ref} ({p.source[:10]})")
         for title, items in (
             ("Rebuild because", p.rebuild),
             ("Needs attention", p.attention),
             ("Manual work", p.manual),
-            ("Unpublished commits", p.source_changes),
             ("Warnings", p.warnings),
-            ("Version pins", p.pins),
-            ("Soname check", p.soname_check),
         ):
             if items:
                 detail.append(f"{title}:")
@@ -1192,47 +1131,79 @@ def annotate(kind: str, text: str) -> None:
 # Commands
 
 
-def load_repos(alarm_src: Source, portal_src: Source):
-    portal = portal_db(portal_src, "db")
-    alarm = {repo: alarm_db(alarm_src, repo, "db") for repo in ALARM_REPOS}
-    cache: dict[str, dict[str, RepoPkg]] = {}
-
-    def load_files() -> dict[str, dict[str, RepoPkg]]:
-        if not cache:
-            for repo in ALARM_REPOS:
-                cache[repo] = alarm_db(alarm_src, repo, "files")
-            cache["portal"] = portal_db(portal_src, "files")
-        return cache
-
-    return portal, alarm, load_files
-
-
 def split_list(text: str | None) -> set[str]:
     return {s.strip() for s in (text or "").replace(" ", ",").split(",") if s.strip()}
 
 
+def alarm_files(source: Source, repo: str, db_path: Path) -> dict[str, RepoPkg]:
+    """The repo's .files database, reused while the .db is unchanged.
+
+    The .files databases are large; scheduled runs keep them in a cache and
+    download them again only when the matching .db changed.
+    """
+    name = f"{repo}/{repo}.files" if source.remote else f"{repo}.files"
+    if source.remote:
+        cached = source.cache / name.replace("/", "_")
+        stamp = source.cache / f"{repo}.files.db-sha256"
+        db_sha = sha256_file(db_path)
+        if cached.is_file() and stamp.is_file() and stamp.read_text().strip() == db_sha:
+            return read_db(cached, repo)
+        path = source.get(name)
+        stamp.write_text(db_sha)
+        return read_db(path, repo)
+    return read_db(source.get(name), repo)
+
+
 def cmd_check(args: argparse.Namespace) -> int:
-    # Only the [portal] packages are worth caching between runs.
+    packages_dir = Path(args.packages_dir)
     cache = Path(args.cache or tempfile.mkdtemp(prefix="portal-rebuild-"))
-    alarm_src = Source(args.alarm, Path(tempfile.mkdtemp(prefix="alarm-")))
+    alarm_src = Source(args.alarm, Path(args.alarm_cache or tempfile.mkdtemp(prefix="alarm-")))
     portal_src = Source(args.portal, cache)
-    portal, alarm, load_files = load_repos(alarm_src, portal_src)
+    portal = portal_db(portal_src, "db")
+    alarm: dict[str, dict[str, RepoPkg]] = {}
+    db_paths: dict[str, Path] = {}
+    for repo in ALARM_REPOS:
+        db_paths[repo] = alarm_src.get(f"{repo}/{repo}.db" if alarm_src.remote else f"{repo}.db")
+        alarm[repo] = read_db(db_paths[repo], repo)
     published: dict[str, list[Package]] = {}
     for entry in sorted(portal.values(), key=lambda p: p.name):
         published.setdefault(entry.base, []).append(fetch_published(portal_src, entry))
     all_pkgs = [p for pkgs in published.values() for p in pkgs]
-    findings = analyze(all_pkgs, portal_view(portal, []), alarm, load_files, args.soname_check)
+    base_of = {p.name: p.base for p in all_pkgs}
+
+    rebuild: dict[str, list[str]] = {}
+    if args.soname_check == "always":
+        files = {repo: alarm_files(alarm_src, repo, db_paths[repo]) for repo in ALARM_REPOS}
+        for name, reasons in check_sonames(all_pkgs, files).items():
+            rebuild.setdefault(base_of[name], []).extend(reasons)
+    repo_plan = BasePlan(REPOSITORY)
+    reverse: dict[str, list[str]] = {}
+    if args.resolve:
+        found = resolution_findings(read_resolution(Path(args.resolve)), portal)
+        for base, reasons in found.rebuild.items():
+            rebuild.setdefault(base, []).extend(reasons)
+        reverse = found.reverse
+        repo_plan.attention, repo_plan.warnings = found.attention, found.warnings
+    else:
+        repo_plan.warnings.append("pacman's resolution was not checked (no --resolve)")
+    if args.soname_check != "always":
+        repo_plan.warnings.append("linked libraries were not checked")
+
+    issues = known_issues(args.issues_json)
     plans = plan_bases(
-        Path(args.packages_dir),
-        portal,
+        packages_dir,
         published,
-        findings,
+        rebuild,
+        reverse,
+        {base: build_inputs(pkgs, alarm) for base, pkgs in published.items()},
         alarm,
         split_list(args.force),
-        args.allow_source_changes,
+        split_list(args.from_main),
         split_list(args.publish_series_upgrade),
-        known_issues(args.issues_json),
+        issues,
     )
+    settle(repo_plan, issues, False)
+    plans.append(repo_plan)
     append_summary(args.summary, render_plan(plans))
     for p in plans:
         for item in p.attention:
@@ -1242,6 +1213,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     matrix = [
         {
             "base": p.base,
+            "source": p.source or "",
             "pkgver": p.target_pkgver or "",
             "pkgrel": p.target_pkgrel or "",
             "version": p.target_version or "",
@@ -1273,32 +1245,10 @@ def new_packages(dirs: list[str], bases: set[str]) -> list[Package]:
     return pkgs
 
 
-def cmd_verify(args: argparse.Namespace) -> int:
-    cache = Path(args.cache or tempfile.mkdtemp(prefix="portal-verify-"))
-    portal, alarm, load_files = load_repos(Source(args.alarm, cache), Source(args.portal, cache))
-    candidates = new_packages(args.candidates, split_list(args.bases))
-    findings = analyze(candidates, portal_view(portal, candidates), alarm, load_files, "always")
-    problems = []
-    lines = ["### Gate: new packages against current ALARM", ""]
-    for c in candidates:
-        f = findings[c.name]
-        live = portal.get(c.name)
-        if live is not None and vercmp(c.version, live.version) <= 0:
-            problems.append(f"{c.name} {c.version} does not supersede the published {live.version}")
-        problems += f.rebuild + f.attention
-        lines.append(f"- {c.name} {c.version} (published {live.version if live else 'none'}); pins: "
-                     + (", ".join(f.pins) or "none") + f"; sonames: {f.soname_check}")
-    lines.append("")
-    lines += [f"- PROBLEM: {p}" for p in problems] or ["All packages are installable and resolve their libraries."]
-    append_summary(args.summary, "\n".join(lines) + "\n")
-    for p in problems:
-        annotate("error", p)
-    return EXIT_OK if not problems else EXIT_FAIL
-
-
 def cmd_set_version(args: argparse.Namespace) -> int:
     path = Path(args.pkgbuild)
-    set_pkgbuild_version(path, args.pkgver or None, args.pkgrel or None)
+    if args.pkgver or args.pkgrel:
+        set_pkgbuild_version(path, args.pkgver or None, args.pkgrel or None)
     v = read_pkgbuild(path)
     if (args.pkgver and v.pkgver != args.pkgver) or (args.pkgrel and v.pkgrel != args.pkgrel):
         raise CheckError(f"{path}: version is {v.full()} after editing")
@@ -1320,6 +1270,21 @@ def cmd_pkgrel(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def cmd_source_tags(args: argparse.Namespace) -> int:
+    """Print `<base> <tag>` for each base among the built packages."""
+    versions: dict[str, set[str]] = {}
+    for d in args.packages:
+        for path in package_files(Path(d)):
+            pkg = read_package(path)
+            versions.setdefault(pkg.base, set()).add(pkg.version)
+    wanted = split_list(args.bases) or set(versions)
+    for base in sorted(wanted):
+        if len(versions.get(base, ())) != 1:
+            raise CheckError(f"{base}: expected one version among the packages, found {sorted(versions.get(base, ()))}")
+        print(f"{base} {source_tag(base, next(iter(versions[base])))}")
+    return EXIT_OK
+
+
 def cmd_stage(args: argparse.Namespace) -> int:
     """Copy the live repo to --out, swapping in the new packages of --bases.
 
@@ -1338,6 +1303,13 @@ def cmd_stage(args: argparse.Namespace) -> int:
                 f"{plan.get(base, {}).get('published')}; rerun the workflow"
             )
     new_pkgs = new_packages(args.new, bases)
+    for pkg in new_pkgs:
+        want = plan[pkg.base]["target_version"]
+        if pkg.version != want:
+            raise CheckError(f"{pkg.name} was built as {pkg.version}, the plan says {want}")
+        old = live.get(pkg.name)
+        if old is not None and vercmp(pkg.version, old.version) <= 0:
+            raise CheckError(f"{pkg.name} {pkg.version} does not supersede the published {old.version}")
     out.mkdir(parents=True, exist_ok=True)
     lists.mkdir(parents=True, exist_ok=True)
     replaced = {p.filename for p in live.values() if p.base in bases}
@@ -1445,13 +1417,16 @@ def issue_actions(plan_json: dict, results: dict[str, str], published: set[str])
 
 def issue_text(action: dict, run_url: str) -> str:
     p = action["plan"]
-    lines = [f"Run: {run_url}", "", f"[portal] {p['base']}: {p['published']}; ALARM: {p['alarm'] or 'absent'}", ""]
+    if p["base"] == REPOSITORY:
+        header = "pacman's resolution of an Arch workspace with [portal]"
+    else:
+        header = f"[portal] {p['base']}: {p['published']}; ALARM: {p['alarm'] or 'absent'}"
+    lines = [f"Run: {run_url}", "", header, ""]
     lines += action["problems"]
     for title, items in (
         ("Rebuild needed because", p["rebuild"]),
         ("Needs attention", p["attention"]),
         ("Manual work", p["manual"]),
-        ("Unpublished commits in packages/" + p["base"], p["source_changes"]),
     ):
         if items:
             lines += ["", f"{title}:"] + [f"- {i}" for i in items]
@@ -1471,7 +1446,11 @@ def cmd_report(args: argparse.Namespace) -> int:
     for a in actions:
         title = ISSUE_TITLE.format(base=a["base"])
         if a["op"] == "close":
-            body = f"Resolved: [portal] {a['base']} is {a['plan']['published']} and needs nothing more. Run: {args.run_url}\n"
+            if a["base"] == REPOSITORY:
+                what = "an Arch workspace resolves again"
+            else:
+                what = f"[portal] {a['base']} is {a['plan']['published']} and needs nothing more"
+            body = f"Resolved: {what}. Run: {args.run_url}\n"
             print(f"closing #{a['issue']} ({a['base']})")
             if not args.dry_run:
                 gh("issue", "close", str(a["issue"]), "--comment", body)
@@ -1501,20 +1480,16 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("check")
     repo_args(p)
     p.add_argument("--packages-dir", default="packages")
-    p.add_argument("--soname-check", choices=("auto", "always", "never"), default="auto")
-    p.add_argument("--force", default="", help="bases to rebuild regardless, or 'all'")
-    p.add_argument("--allow-source-changes", action="store_true")
+    p.add_argument("--alarm-cache", help="directory that keeps ALARM's .files databases between runs")
+    p.add_argument("--resolve", help="directory with resolve-in-container.sh's results")
+    p.add_argument("--soname-check", choices=("always", "never"), default="always")
+    p.add_argument("--force", default="", help="bases to rebuild from their published source regardless, or 'all'")
+    p.add_argument("--from-main", default="", help="bases to build and publish from main, or 'all'")
     p.add_argument("--publish-series-upgrade", default="", help="bases whose new release series may be published")
     p.add_argument("--issues-json", help="output of gh issue list --json number,title,body,comments")
     p.add_argument("--plan", help="write the plan as JSON")
     p.add_argument("--github-output")
     p.set_defaults(func=cmd_check)
-
-    p = sub.add_parser("verify")
-    repo_args(p)
-    p.add_argument("--candidates", required=True, nargs="+", help="directories with the new packages")
-    p.add_argument("--bases", required=True, help="the bases to check")
-    p.set_defaults(func=cmd_verify)
 
     p = sub.add_parser("set-version")
     p.add_argument("--pkgbuild", required=True)
@@ -1527,6 +1502,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--portal", required=True)
     p.add_argument("--base")
     p.set_defaults(func=cmd_pkgrel)
+
+    p = sub.add_parser("source-tags")
+    p.add_argument("--packages", required=True, nargs="+", help="directories with built packages")
+    p.add_argument("--bases", default="", help="limit to these bases")
+    p.set_defaults(func=cmd_source_tags)
 
     p = sub.add_parser("stage")
     p.add_argument("--live", required=True, help="directory with every live repo-aarch64 asset")

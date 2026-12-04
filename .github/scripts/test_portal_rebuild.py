@@ -134,13 +134,6 @@ class DepTest(unittest.TestCase):
         self.assertEqual(pr.parse_dep("plasma-keyboard: virtual keyboard"), pr.Dep("plasma-keyboard"))
         self.assertRaises(pr.CheckError, pr.parse_dep, "=1.0")
 
-    def test_matches(self):
-        dep = pr.parse_dep("qt6-base=6.12.1")
-        self.assertTrue(pr.version_matches("6.12.1-2", dep))
-        self.assertFalse(pr.version_matches("6.12.2-1", dep))
-        self.assertTrue(pr.version_matches("6.8.3-1", pr.parse_dep("kdecoration<6.9")))
-        self.assertFalse(pr.version_matches("6.9.0-1", pr.parse_dep("kdecoration<6.9")))
-
 
 class PkgrelTest(unittest.TestCase):
     def pb(self, ver, rel, epoch=None):
@@ -201,6 +194,50 @@ class ArchiveTest(unittest.TestCase):
             self.assertRaises(pr.CheckError, pr.read_db, path, "extra")
 
 
+class ResolutionTest(unittest.TestCase):
+    # What pacman 7.1 printed for a [portal] kwin pinned to a Qt ALARM no
+    # longer has, cascades included.
+    BROKEN = """resolving dependencies...
+error: failed to prepare transaction (could not satisfy dependencies)
+:: unable to satisfy dependency 'qt6-base=6.12.0' required by kwin
+:: unable to satisfy dependency 'libinput.so=9-64' required by kwin
+:: unable to satisfy dependency 'qt6-base=6.12.0' required by kwin
+:: unable to satisfy dependency 'kwin' required by plasma-workspace
+:: unable to satisfy dependency 'plasma-workspace' required by plasma-desktop
+"""
+
+    def write(self, tmp: Path, with_portal: tuple[int, str], alarm_only: tuple[int, str] = (0, "")) -> Path:
+        for name, (rc, log) in (("with-portal", with_portal), ("alarm-only", alarm_only)):
+            (tmp / f"{name}.log").write_text(log)
+            (tmp / f"{name}.exit").write_text(f"{rc}\n")
+        return tmp
+
+    def test_parse(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            res = pr.read_resolution(self.write(Path(tmp), (1, self.BROKEN)))
+        self.assertFalse(res.ok)
+        self.assertEqual(res.unsatisfied[:2], [("qt6-base=6.12.0", "kwin"), ("libinput.so=9-64", "kwin")])
+        self.assertEqual(len(res.unsatisfied), 4)
+        self.assertEqual(res.errors, [])
+
+    def test_missing_result_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertRaises(pr.CheckError, pr.read_resolution, Path(tmp))
+
+    def test_unknown_failure_keeps_the_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            res = pr.read_resolution(self.write(Path(tmp), (1, "error: target not found: foo\n")))
+        self.assertEqual(res.errors, ["error: target not found: foo"])
+
+    def test_pkg_ref_name(self):
+        self.assertEqual(pr.pkg_ref_name("kwin-6.8.3-3.1"), "kwin")
+        self.assertEqual(pr.pkg_ref_name("mesa-1:27.0.0-93.1"), "mesa")
+        self.assertEqual(pr.pkg_ref_name("xorg-xwayland"), "xorg-xwayland")
+
+    def test_source_tag(self):
+        self.assertEqual(pr.source_tag("mesa", "1:27.0.0-93.1"), "pkg/mesa/1_27.0.0-93.1")
+
+
 class Fixture:
     """A small [portal] + ALARM world with kwin, mesa and their inputs."""
 
@@ -224,6 +261,9 @@ class Fixture:
         }
         self.installed = {"glibc": "2.43-1", "qt6-base": "6.12.1-1", "kdecoration": "6.8.3-1",
                           "libinput": "1.32.0-2", "llvm-libs": "23.1.5-1"}
+        # What resolve-in-container.sh would have found: (exit code, log).
+        self.pacman = (0, "")
+        self.pacman_alarm = (0, "")
         self.data = tmp / "data"
         self.data.mkdir()
         self.repo = tmp / "repo"
@@ -233,13 +273,24 @@ class Fixture:
             ver = "6.8.3" if base == "kwin" else "27.0.0"
             epoch = "epoch=1\n" if base == "mesa" else ""
             (d / "PKGBUILD").write_text(f"pkgname={base}\npkgver={ver}\npkgrel={rel}\n{epoch}")
-        for cmd in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "init"]):
+        for cmd in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "init"],
+                    ["tag", "pkg/kwin/6.8.3-3.1"], ["tag", "pkg/mesa/1_27.0.0-93.1"]):
             self.git(*cmd, date=500)
+        self.published_commit = self.rev("HEAD")
 
     def git(self, *args, date=500):
         env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t",
                    GIT_COMMITTER_EMAIL="t@t", GIT_AUTHOR_DATE=f"@{date} +0000", GIT_COMMITTER_DATE=f"@{date} +0000")
         subprocess.run(["git", *args], cwd=self.repo, env=env, check=True, capture_output=True)
+
+    def rev(self, ref: str) -> str:
+        return subprocess.run(["git", "rev-parse", ref], cwd=self.repo, check=True, capture_output=True,
+                              text=True).stdout.strip()
+
+    def commit_change(self, base: str = "kwin") -> None:
+        (self.repo / "packages" / base / "kwin.patch").write_text("unpublished work\n")
+        self.git("add", "-A", date=5000)
+        self.git("commit", "-q", "-m", "work in progress", date=5000)
 
     def set(self, repo: str, name: str, **fields):
         for p in self.alarm[repo]:
@@ -248,15 +299,23 @@ class Fixture:
                 return
         self.alarm[repo].append({"NAME": name, **fields})
 
+    def unsatisfied(self, *pairs: tuple[str, str], alarm_ok: bool = True):
+        log = "error: failed to prepare transaction (could not satisfy dependencies)\n"
+        log += "".join(f":: unable to satisfy dependency '{d}' required by {r}\n" for d, r in pairs)
+        self.pacman = (1, log)
+        if not alarm_ok:
+            self.pacman_alarm = (1, log)
+
     def build(self):
         kwin = write_pkg(self.data / "kwin-6.8.3-3.1-aarch64.pkg.tar", "kwin", "6.8.3-3.1",
-                         ["glibc", "qt6-base", "kdecoration", "libinput", "qt6-base=6.12.1"], self.installed,
+                         ["glibc", "qt6-base", "kdecoration", "libinput", "qt6-base=6.12.1", "libinput.so=10-64"],
+                         self.installed,
                          {"usr/bin/kwin_wayland": ["libc.so.6", "libQt6Core.so.6", "libinput.so.10",
                                                    "libkdecorations3private.so.2", "libkwin.so.6"],
                           "usr/lib/libkwin.so.6.8.3": ["libc.so.6"]},
                          symlinks={"usr/lib/libkwin.so.6": "libkwin.so.6.8.3"})
         mesa = write_pkg(self.data / "mesa-1_27.0.0-93.1-aarch64.pkg.tar", "mesa", "1:27.0.0-93.1",
-                         ["glibc", "llvm-libs"], self.installed,
+                         ["glibc", "llvm-libs", "libLLVM.so=23.1-64"], self.installed,
                          {"usr/lib/libgallium-27.so": ["libc.so.6", "libLLVM.so.23.1"]})
         portal = []
         for pkg in (kwin, mesa):
@@ -268,12 +327,17 @@ class Fixture:
         for repo, pkgs in self.alarm.items():
             write_db(self.data / f"{repo}.db", pkgs)
             write_db(self.data / f"{repo}.files", pkgs, files=True)
+        resolve = self.tmp / "resolve"
+        resolve.mkdir(exist_ok=True)
+        for name, (rc, log) in (("with-portal", self.pacman), ("alarm-only", self.pacman_alarm)):
+            (resolve / f"{name}.log").write_text(log)
+            (resolve / f"{name}.exit").write_text(f"{rc}\n")
 
     def check(self, *extra, issues=None) -> dict:
         self.build()
         plan = self.tmp / "plan.json"
         args = ["check", "--alarm", str(self.data), "--portal", str(self.data), "--packages-dir",
-                str(self.repo / "packages"), "--plan", str(plan), "--soname-check", "auto", *extra]
+                str(self.repo / "packages"), "--plan", str(plan), "--resolve", str(self.tmp / "resolve"), *extra]
         if issues is not None:
             (self.tmp / "issues.json").write_text(json.dumps(issues))
             args += ["--issues-json", str(self.tmp / "issues.json")]
@@ -281,7 +345,9 @@ class Fixture:
             rc = pr.main(args)
         if rc != 0:
             raise AssertionError(f"check exited {rc}")
-        return {b["base"]: b for b in json.loads(plan.read_text())["bases"]}
+        data = json.loads(plan.read_text())
+        self.matrix = data["matrix"]
+        return {b["base"]: b for b in data["bases"]}
 
 
 class PlanTest(unittest.TestCase):
@@ -293,48 +359,78 @@ class PlanTest(unittest.TestCase):
         self.addCleanup(pr.MIN_PACKAGES.update, self._min)
         self.f = Fixture(Path(self._tmp.name))
 
+    def summary(self, p):
+        return (p["status"], p["action"], p["target_version"])
+
     def test_nothing_changed(self):
         plan = self.f.check()
-        self.assertEqual(plan["kwin"]["status"], "ok")
-        self.assertEqual(plan["mesa"]["status"], "ok")
+        self.assertEqual([plan[b]["status"] for b in ("kwin", "mesa", "repository")], ["ok", "ok", "ok"])
+        self.assertEqual(self.f.matrix, [])
 
-    def test_qt_pkgrel_bump_is_ignored(self):
-        self.f.set("extra", "qt6-base", VERSION="6.12.1-2")
-        self.assertEqual(self.f.check()["kwin"]["status"], "ok")
-
-    def test_qt_patch_release_rebuilds_kwin(self):
+    def test_unsatisfied_pin_rebuilds_from_the_published_commit(self):
         self.f.set("extra", "qt6-base", VERSION="6.12.2-1")
-        kwin = self.f.check()["kwin"]
-        self.assertEqual((kwin["status"], kwin["action"], kwin["target_version"]), ("build", "rebuild", "6.8.3-3.2"))
+        self.f.unsatisfied(("qt6-base=6.12.1", "kwin"), ("kwin", "plasma-workspace"))
+        plan = self.f.check()
+        kwin = plan["kwin"]
+        self.assertEqual(self.summary(kwin), ("build", "rebuild", "6.8.3-3.2"))
+        self.assertEqual((kwin["source"], kwin["source_ref"]), (self.f.published_commit, "pkg/kwin/6.8.3-3.1"))
         self.assertIn("qt6-base=6.12.1", kwin["rebuild"][0])
+        # plasma-workspace only failed because kwin did.
+        self.assertEqual(kwin["attention"], [])
+        self.assertEqual(plan["repository"]["status"], "ok")
+        self.assertEqual(self.f.matrix[0]["source"], self.f.published_commit)
 
-    def test_soname_bump_rebuilds(self):
-        self.f.set("extra", "libinput", VERSION="1.33.0-1", PROVIDES=["libinput.so=11-64"],
-                   FILES=["usr/lib/libinput.so.11"])
+    def test_unpublished_work_on_main_does_not_block_a_rebuild(self):
+        self.f.commit_change()
+        self.f.unsatisfied(("qt6-base=6.12.1", "kwin"))
+        kwin = self.f.check()["kwin"]
+        self.assertEqual(self.summary(kwin), ("build", "rebuild", "6.8.3-3.2"))
+        self.assertEqual(kwin["source"], self.f.published_commit)
+
+    def test_llvm_soname_rebuilds_mesa(self):
+        self.f.unsatisfied(("libLLVM.so=23.1-64", "mesa"))
+        self.assertEqual(self.summary(self.f.check()["mesa"]), ("build", "rebuild", "1:27.0.0-93.2"))
+
+    def test_soname_without_a_versioned_provide_is_checked_in_files(self):
+        self.f.set("extra", "qt6-base", VERSION="6.13.0-1", FILES=["usr/lib/libQt6Core.so.7"])
         kwin = self.f.check()["kwin"]
         self.assertEqual(kwin["status"], "build")
-        self.assertTrue(any("libinput.so.10" in r for r in kwin["rebuild"]))
+        self.assertTrue(any("libQt6Core.so.6" in r for r in kwin["rebuild"]))
 
-    def test_llvm_bump_rebuilds_mesa(self):
-        self.f.set("extra", "llvm-libs", VERSION="24.1.0-1", PROVIDES=["libLLVM.so=24.1-64"],
-                   FILES=["usr/lib/libLLVM.so.24.1"])
-        mesa = self.f.check()["mesa"]
-        self.assertEqual((mesa["status"], mesa["target_version"]), ("build", "1:27.0.0-93.2"))
+    def test_missing_tag_blocks_until_published_from_main(self):
+        self.f.git("tag", "-d", "pkg/kwin/6.8.3-3.1")
+        self.f.unsatisfied(("qt6-base=6.12.1", "kwin"))
+        kwin = self.f.check()["kwin"]
+        self.assertEqual(kwin["status"], "blocked")
+        self.assertIn("from_main=kwin", kwin["attention"][-1])
+        kwin = self.f.check("--from-main", "kwin")["kwin"]
+        self.assertEqual(self.summary(kwin), ("build", "rebuild", "6.8.3-3.2"))
+        self.assertEqual((kwin["source"], kwin["source_ref"]), (self.f.rev("HEAD"), "main"))
 
-    def test_soname_moved_to_other_package_needs_attention(self):
-        self.f.set("extra", "libinput", VERSION="1.33.0-1", FILES=[])
-        self.f.set("extra", "libinput-tools", VERSION="1.33.0-1", FILES=["usr/lib/libinput.so.10"])
-        self.assertEqual(self.f.check()["kwin"]["status"], "blocked")
+    def test_from_main_publishes_unpublished_work(self):
+        self.f.commit_change()
+        kwin = self.f.check("--from-main", "kwin")["kwin"]
+        self.assertEqual(self.summary(kwin), ("build", "rebuild", "6.8.3-3.2"))
+        self.assertEqual(kwin["source"], self.f.rev("HEAD"))
 
     def test_alarm_point_release_rebases_kwin(self):
         self.f.set("extra", "kwin", VERSION="6.8.4-1")
         kwin = self.f.check()["kwin"]
         self.assertEqual((kwin["status"], kwin["action"], kwin["target_version"], kwin["hold"], kwin["update_sums"]),
                          ("build", "rebase", "6.8.4-1", False, True))
+        self.assertEqual(kwin["source"], self.f.rev("HEAD"))
+
+    def test_rebase_waits_for_unpublished_work(self):
+        self.f.commit_change()
+        self.f.set("extra", "kwin", VERSION="6.8.4-1")
+        self.assertEqual(self.f.check()["kwin"]["status"], "blocked")
+        kwin = self.f.check("--from-main", "kwin")["kwin"]
+        self.assertEqual(self.summary(kwin), ("build", "rebase", "6.8.4-1"))
 
     def test_new_plasma_series_is_held(self):
         self.f.set("extra", "kwin", VERSION="6.9.0-1")
         self.assertTrue(self.f.check()["kwin"]["hold"])
+        self.assertEqual(self.f.matrix[0]["publish"], "false")
         self.assertFalse(self.f.check("--publish-series-upgrade", "kwin")["kwin"]["hold"])
 
     def test_newer_alarm_mesa_asks_for_a_manual_rebase(self):
@@ -343,50 +439,69 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(mesa["status"], "manual")
         self.assertTrue(mesa["needs_issue"])
 
-    def test_versioned_reverse_dependency_blocks(self):
-        self.f.set("extra", "plasma-workspace", DEPENDS=["kwin>=6.8.4"])
+    def test_alarm_package_needing_a_newer_kwin_blocks(self):
+        self.f.unsatisfied(("kwin>=6.8.4", "plasma-workspace"))
+        kwin = self.f.check()["kwin"]
+        self.assertEqual(kwin["status"], "blocked")
+        self.assertIn("plasma-workspace", kwin["attention"][0])
+
+    def test_alarm_package_needing_a_newer_kwin_is_fixed_by_the_rebase(self):
+        self.f.set("extra", "kwin", VERSION="6.8.4-1")
+        self.f.unsatisfied(("kwin>=6.8.4", "plasma-workspace"))
+        kwin = self.f.check()["kwin"]
+        self.assertEqual(self.summary(kwin), ("build", "rebase", "6.8.4-1"))
+
+    def test_conflict_blocks(self):
+        self.f.pacman = (1, ":: kwin-6.8.3-3.1 and kwin-ng-1.0-1 are in conflict\n"
+                            "error: unresolvable package conflicts detected\n")
         self.assertEqual(self.f.check()["kwin"]["status"], "blocked")
 
-    def test_missing_dependency_blocks(self):
-        self.f.alarm["extra"] = [p for p in self.f.alarm["extra"] if p["NAME"] != "kdecoration"]
-        self.assertEqual(self.f.check()["kwin"]["status"], "blocked")
+    def test_failure_pacman_cannot_attribute_opens_a_repository_issue(self):
+        self.f.pacman = (1, "error: target not found: inter-font\n")
+        plan = self.f.check()
+        self.assertEqual(plan["repository"]["status"], "blocked")
+        self.assertEqual((plan["kwin"]["status"], plan["mesa"]["status"]), ("ok", "ok"))
+
+    def test_alarm_broken_on_its_own_is_only_a_warning(self):
+        self.f.pacman = self.f.pacman_alarm = (1, "error: target not found: inter-font\n")
+        repo = self.f.check()["repository"]
+        self.assertEqual(repo["status"], "ok")
+        self.assertIn("not caused by [portal]", repo["warnings"][0])
 
     def test_force(self):
         kwin = self.f.check("--force", "kwin")["kwin"]
-        self.assertEqual((kwin["status"], kwin["target_version"]), ("build", "6.8.3-3.2"))
-
-    def test_unpublished_source_change_blocks_until_allowed(self):
-        (self.f.repo / "packages/kwin/kwin.patch").write_text("change\n")
-        self.f.git("add", "-A", date=5000)
-        self.f.git("commit", "-q", "-m", "patch", date=5000)
-        self.f.set("extra", "qt6-base", VERSION="6.12.2-1")
-        self.assertEqual(self.f.check()["kwin"]["status"], "blocked")
-        self.assertEqual(self.f.check("--allow-source-changes")["kwin"]["status"], "build")
-
-    def test_version_bookkeeping_commit_is_not_a_source_change(self):
-        path = self.f.repo / "packages/kwin/PKGBUILD"
-        path.write_text(path.read_text().replace("pkgrel=3.1", "pkgrel=3.2"))
-        self.f.git("commit", "-q", "-am", "bump", date=5000)
-        self.f.set("extra", "qt6-base", VERSION="6.12.2-1")
-        kwin = self.f.check()["kwin"]
-        self.assertEqual((kwin["status"], kwin["target_version"]), ("build", "6.8.3-3.2"))
+        self.assertEqual(self.summary(kwin), ("build", "rebuild", "6.8.3-3.2"))
+        self.assertEqual(kwin["source"], self.f.published_commit)
 
     def test_known_failure_is_not_retried_until_inputs_move(self):
+        self.f.unsatisfied(("qt6-base=6.12.1", "kwin"))
         self.f.set("extra", "qt6-base", VERSION="6.12.2-1")
         fp = self.f.check()["kwin"]["fingerprint"]
         issues = [{"number": 7, "title": "[portal] kwin: automatic rebuild needs attention", "body": "x",
                    "comments": [{"body": f"<!-- portal-rebuild fingerprint={fp} -->"}]}]
         self.assertEqual(self.f.check(issues=issues)["kwin"]["status"], "known")
-        self.f.set("extra", "kdecoration", VERSION="6.8.3-2")
+        self.f.set("extra", "qt6-base", VERSION="6.12.3-1")
         self.assertEqual(self.f.check(issues=issues)["kwin"]["status"], "build")
+        self.f.set("extra", "qt6-base", VERSION="6.12.2-1")
         self.assertEqual(self.f.check("--force", "kwin", issues=issues)["kwin"]["status"], "build")
+
+    def test_source_tags_command(self):
+        self.f.build()
+        built = self.f.tmp / "built"
+        built.mkdir()
+        for pkg in self.f.data.glob("*.pkg.tar"):
+            (built / (pkg.name + ".gz")).write_bytes(gzip.compress(pkg.read_bytes()))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(pr.main(["source-tags", "--packages", str(built)]), 0)
+        self.assertEqual(out.getvalue().split("\n")[:2], ["kwin pkg/kwin/6.8.3-3.1", "mesa pkg/mesa/1_27.0.0-93.1"])
 
 
 class IssueTest(unittest.TestCase):
     def base(self, **kw):
         p = {"base": "kwin", "status": "build", "action": "rebuild", "target_version": "6.8.3-3.2",
              "published": "6.8.3-3.1", "alarm": "6.8.3-3", "hold": False, "manual": [], "attention": [],
-             "rebuild": ["x"], "source_changes": [], "fingerprint": "f1", "issue": None, "issue_fingerprint": None}
+             "rebuild": ["x"], "fingerprint": "f1", "issue": None, "issue_fingerprint": None}
         p.update(kw)
         return {"bases": [p]}
 
@@ -410,14 +525,12 @@ class IssueTest(unittest.TestCase):
     def test_known_is_quiet(self):
         self.assertEqual(pr.issue_actions(self.base(status="known", issue=3), {}, set()), [])
 
-
-class BookkeepingTest(unittest.TestCase):
-    def test_lines(self):
-        for line in ("+pkgver=6.8.4", "-pkgrel=3.1", "+sha256sums=('abc'", "+  'fd5cb783f220ea4526a9afee2f72b582c3e87ef7f91b19bc5c7a6662ffe7fbdc'",
-                     "-  'SKIP'", "+  'SKIP')"):
-            self.assertTrue(pr.BOOKKEEPING_RE.match(line), line)
-        for line in ("+depends+=(foo)", "+  patch -Np1 -i x", "-_dirver=6.8"):
-            self.assertFalse(pr.BOOKKEEPING_RE.match(line), line)
+    def test_repository_issue(self):
+        plan = self.base(base="repository", status="blocked", action="none", target_version=None,
+                         published=None, alarm=None, rebuild=[], attention=["pacman cannot ..."])
+        acts = pr.issue_actions(plan, {}, set())
+        self.assertEqual(acts[0]["op"], "report")
+        self.assertIn("pacman's resolution", pr.issue_text(acts[0], "run"))
 
 
 if __name__ == "__main__":
