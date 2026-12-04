@@ -79,8 +79,8 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$PWD/out/${{ matrix.pkg }}"
-          # The source commit's time becomes the builddate, which the
-          # scheduled rebuild compares with later commits to packages/.
+          # The source commit's time becomes the builddate, so a rebuild of
+          # the same commit gets the same timestamps.
           docker run --rm \
             -v "$PWD:/work" \
             -e "PKG=${{ matrix.pkg }}" \
