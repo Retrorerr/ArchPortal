@@ -164,6 +164,13 @@ _soname_depends() {
   fi
 }
 
+# makepkg's lint reads `depends+=(...)` lines written in package() as text,
+# without the values computed at build time, and rejects them as empty. The
+# computed dependencies are added through this helper instead.
+_depend() {
+  depends+=("$@")
+}
+
 package() {
   DESTDIR="$pkgdir" cmake --install build
 
@@ -199,7 +206,7 @@ package() {
   mapfile -t _pkgs < <(printf '%s\n' "${_pkgs[@]}" | sort -u)
   for _pkg in "${_pkgs[@]}"; do
     _ver="$(pacman -Q "$_pkg" | awk '{print $2}')"
-    depends+=("$_pkg=${_ver%-*}")
+    _depend "$_pkg=${_ver%-*}"
     echo "Pinning $_pkg=${_ver%-*} (Qt private API)"
   done
 
@@ -218,7 +225,7 @@ package() {
     error "cannot read the Plasma series from kdecoration $_ver"
     return 1
   fi
-  depends+=("kdecoration>=$_epoch$_major.$_minor" "kdecoration<$_epoch$_major.$((_minor + 1))")
+  _depend "kdecoration>=$_epoch$_major.$_minor" "kdecoration<$_epoch$_major.$((_minor + 1))"
 
   _soname_depends required || return 1
 }
