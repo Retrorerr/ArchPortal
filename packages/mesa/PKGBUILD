@@ -133,31 +133,33 @@ _pick() {
   done
 }
 
-# Depend on the exact libLLVM soname this package links. llvm-libs provides
-# it as libLLVM.so=<major>.<minor>-64, so an LLVM update blocks `pacman -Syu`
-# until mesa is rebuilt instead of breaking the GPU drivers at runtime.
-# Pass "required" for a package that must link LLVM.
-_llvm_depends() {
-  local ver
-  # readelf fails on the non-ELF files; that is not an error here.
-  ver="$({ find "$pkgdir" -type f -exec readelf -d {} + 2>/dev/null || :; } |
-    sed -n 's/.*(NEEDED).*\[libLLVM\.so\.\([^]]*\)\]$/\1/p' | sort -u)"
-  if [[ -z $ver ]]; then
-    if [[ ${1-} == required ]]; then
-      error "$pkgname does not link libLLVM"
-      return 1
+# Depend on the exact soname of every library this package links whose
+# provider declares it versioned (libfoo.so=N-64, as Arch packages do). A
+# soname bump in ALARM then holds `pacman -Syu` until this package is rebuilt,
+# instead of leaving a program that no longer starts. Pass "required" when
+# the package must have at least one such dependency, so a broken scan fails.
+_soname_depends() {
+  local _so _dep _added=0 _sonames=()
+  mapfile -t _sonames < <(
+    # readelf fails on the non-ELF files; that is not an error here.
+    { find "$pkgdir" -type f -exec readelf -d {} + 2>/dev/null || :; } |
+      sed -n 's/.*(NEEDED).*\[\(.*\)\]$/\1/p' | sort -u
+  )
+  for _so in "${_sonames[@]}"; do
+    [[ $_so =~ ^(.+\.so)\.([0-9][0-9.]*)$ ]] || continue
+    # A library the package ships itself is not a dependency.
+    [[ -e $pkgdir/usr/lib/$_so ]] && continue
+    _dep="${BASH_REMATCH[1]}=${BASH_REMATCH[2]}-64"
+    if pacman -T "$_dep" >/dev/null; then
+      depends+=("$_dep")
+      _added=$((_added + 1))
     fi
-    return 0
-  fi
-  if [[ $ver == *$'\n'* ]]; then
-    error "$pkgname links several libLLVM sonames: $ver"
+  done
+  echo "$pkgname: $_added soname dependencies"
+  if [[ ${1-} == required ]] && ((_added == 0)); then
+    error "$pkgname links no library with a versioned soname; the readelf scan is broken"
     return 1
   fi
-  if ! pacman -T "libLLVM.so=$ver-64" >/dev/null; then
-    error "no installed package provides libLLVM.so=$ver-64"
-    return 1
-  fi
-  depends+=("libLLVM.so=$ver-64")
 }
 
 package_mesa() {
@@ -220,7 +222,7 @@ package_mesa() {
   )
 
   install -Dm644 mesa/docs/license.rst -t "$pkgdir/usr/share/licenses/$pkgname"
-  _llvm_depends required || return 1
+  _soname_depends required || return 1
 }
 
 package_vulkan-freedreno() {
@@ -249,7 +251,7 @@ package_vulkan-freedreno() {
 
   mv vkfdreno/* "$pkgdir"
   install -Dm644 mesa/docs/license.rst -t "$pkgdir/usr/share/licenses/$pkgname"
-  _llvm_depends || return 1
+  _soname_depends || return 1
 }
 
 package_vulkan-mesa-implicit-layers() {
@@ -260,7 +262,7 @@ package_vulkan-mesa-implicit-layers() {
 
   mv vkdevice/* "$pkgdir"
   install -Dm644 mesa/docs/license.rst -t "$pkgdir/usr/share/licenses/$pkgname"
-  _llvm_depends || return 1
+  _soname_depends || return 1
 }
 
 package_vulkan-mesa-layers() {
@@ -271,5 +273,5 @@ package_vulkan-mesa-layers() {
 
   mv vklayer/* "$pkgdir"
   install -Dm644 mesa/docs/license.rst -t "$pkgdir/usr/share/licenses/$pkgname"
-  _llvm_depends || return 1
+  _soname_depends || return 1
 }

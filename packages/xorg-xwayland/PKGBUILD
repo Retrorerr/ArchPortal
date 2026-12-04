@@ -85,10 +85,40 @@ build() {
   ninja -C build -j "${JOBS:-$(nproc)}"
 }
 
+# Depend on the exact soname of every library this package links whose
+# provider declares it versioned (libfoo.so=N-64, as Arch packages do). A
+# soname bump in ALARM then holds `pacman -Syu` until this package is rebuilt,
+# instead of leaving a program that no longer starts. Pass "required" when
+# the package must have at least one such dependency, so a broken scan fails.
+_soname_depends() {
+  local _so _dep _added=0 _sonames=()
+  mapfile -t _sonames < <(
+    # readelf fails on the non-ELF files; that is not an error here.
+    { find "$pkgdir" -type f -exec readelf -d {} + 2>/dev/null || :; } |
+      sed -n 's/.*(NEEDED).*\[\(.*\)\]$/\1/p' | sort -u
+  )
+  for _so in "${_sonames[@]}"; do
+    [[ $_so =~ ^(.+\.so)\.([0-9][0-9.]*)$ ]] || continue
+    # A library the package ships itself is not a dependency.
+    [[ -e $pkgdir/usr/lib/$_so ]] && continue
+    _dep="${BASH_REMATCH[1]}=${BASH_REMATCH[2]}-64"
+    if pacman -T "$_dep" >/dev/null; then
+      depends+=("$_dep")
+      _added=$((_added + 1))
+    fi
+  done
+  echo "$pkgname: $_added soname dependencies"
+  if [[ ${1-} == required ]] && ((_added == 0)); then
+    error "$pkgname links no library with a versioned soname; the readelf scan is broken"
+    return 1
+  fi
+}
+
 package() {
   DESTDIR="${pkgdir}" ninja -C build install
   rm "${pkgdir}"/usr/lib/xorg/protocol.txt
   rmdir "${pkgdir}"/usr/lib/xorg
   rm "${pkgdir}"/usr/share/man/man1/Xserver.1
   install -m644 -Dt "${pkgdir}/usr/share/licenses/${pkgname}" "xwayland-$pkgver/COPYING"
+  _soname_depends required || return 1
 }
