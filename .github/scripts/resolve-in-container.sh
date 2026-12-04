@@ -2,9 +2,10 @@
 # Ask pacman, in a clean lfdevs/archlinuxarm:base-devel container, whether an
 # Arch workspace can still be installed and upgraded: resolve every [portal]
 # package plus the rootfs package list (rootfs/build_arch_rootfs.sh, mounted
-# at /work) with [portal] above [core] and [extra], as on a workspace. The
-# same set is resolved once more without [portal], so a problem in ALARM
-# itself is not blamed on [portal].
+# at /work) with [portal] above [core] and [extra], as on a workspace, as
+# part of a full upgrade (-u), so the packages the image already has are
+# taken at their current versions too. The same set is resolved once more
+# without [portal], so a problem in ALARM itself is not blamed on [portal].
 #
 # Environment: PORTAL_REPO (the [portal] server URL), ALARM_MIRROR.
 # Writes to /out: portal-names, with-portal.log, with-portal.exit,
@@ -47,7 +48,7 @@ resolve() {
   echo "$name: pacman exited $rc"
 }
 
-resolve with-portal -Sp --noconfirm "${portal[@]}" "${PACKAGES[@]}"
+resolve with-portal -Spu --noconfirm "${portal[@]}" "${PACKAGES[@]}"
 # Without [portal], ask only for the names ALARM has (yay is [portal]-only).
 alarm_names=()
 for n in "${portal[@]}"; do
@@ -55,4 +56,4 @@ for n in "${portal[@]}"; do
     alarm_names+=("$n")
   fi
 done
-resolve alarm-only --config /etc/pacman-alarm.conf -Sp --noconfirm "${alarm_names[@]}" "${PACKAGES[@]}"
+resolve alarm-only --config /etc/pacman-alarm.conf -Spu --noconfirm "${alarm_names[@]}" "${PACKAGES[@]}"
