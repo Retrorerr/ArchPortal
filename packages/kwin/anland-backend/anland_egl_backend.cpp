@@ -312,7 +312,6 @@ bool AnlandEglLayer::doEndFrame(const Region &renderedDeviceRegion, const Region
 bool AnlandEglLayer::doEndFrame(const QRegion &renderedDeviceRegion, const QRegion &damagedDeviceRegion, OutputFrame *frame)
 #endif
 {
-    glFlush(); // flush pending rendering commands into the dmabuf.
     // Every buffer owes this frame's damage; the buffer we just painted is now
     // fully up to date, so clear its debt.
     for (int i = 0; i < m_bufCount; i++) {
@@ -323,11 +322,27 @@ bool AnlandEglLayer::doEndFrame(const QRegion &renderedDeviceRegion, const QRegi
     }
 
     if (damagedDeviceRegion.isEmpty() && !m_needsInitialPresent) {
-        setPendingFence(-1);
+        if (renderedDeviceRegion.isEmpty()) {
+            setPendingFence(-1);
+            m_frameRendered = false;
+            return true;
+        }
+        // Defense in depth: if accumulated damage still emitted GPU writes into
+        // m_currentIndex, flush and pass a completion fence alongside the skip
+        // notice so cancelBuffer keeps the dma-buf fenced until they finish.
+        glFlush();
+        EGLNativeFence fence{m_backend->eglDisplayObject()};
+        if (fence.isValid()) {
+            setPendingFence(fence.takeFileDescriptor().take());
+        } else {
+            glFinish();
+            setPendingFence(-1);
+        }
         m_frameRendered = false;
         return true;
     }
     m_needsInitialPresent = false;
+    glFlush(); // flush pending rendering commands into the dmabuf.
 
     // Wait until the consumer publishes its next target before scheduling a
     // catch-up repaint. The current slot may be selected again, so scheduling

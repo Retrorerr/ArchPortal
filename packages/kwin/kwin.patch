@@ -542,3 +542,845 @@
      InternalWindow *internalWindow = platformWindow->internalWindow();
      if (!internalWindow) {
          return;
+--- a/src/compositor.cpp
++++ b/src/compositor.cpp
+@@ -969,7 +969,7 @@
+             layer.surfaceDamage |= layer.view->collectDamage();
+             layer.surfaceDamage |= layer.view->layer()->deviceRepaints();
+             layer.view->layer()->resetRepaints();
+-            if (layer.view->layer()->isEnabled() && !layer.directScanout) {
++            if (layer.view->layer()->isEnabled() && !layer.directScanout && !layer.surfaceDamage.isEmpty()) {
+                 if (!renderLayer(layer.view, logicalOutput, output, frame, layer.surfaceDamage)) {
+                     return std::unexpected(OutputError{
+                         .code = OutputErrorCode::Other,
+--- a/src/scene/backgroundeffectitem.h
++++ b/src/scene/backgroundeffectitem.h
+@@ -9,9 +9,12 @@
+ #pragma once
+ #include "item.h"
+ 
++#include <unordered_map>
++
+ namespace KWin
+ {
+ 
++class RenderView;
+ class WindowItem;
+ 
+ /**
+@@ -27,9 +30,15 @@
+     explicit BackgroundEffectItem(WindowItem *parentItem);
+ 
+     void setEffectBoundingRect(const RectF &boundingRect);
++    void setEffectRegion(const RegionF &region);
++    RegionF effectRegion() const;
+ 
+     uint32_t pixelsToExpandRepaintsBelowOpaqueRegions() const;
+     void setPixelsToExpandRepaintsBelowOpaqueRegions(uint32_t pixels);
++
++    void addBelowDamage(RenderView *view, const Region &deviceDamage);
++    Region takeBelowDamage(RenderView *view);
++    void clearBelowDamage(RenderView *view);
+ 
+ private:
+     void updateGeometry();
+@@ -37,6 +46,8 @@
+     uint32_t m_pixelsToExpandRepaintsBelowOpaqueRegions = 0;
+     WindowItem *const m_windowItem;
+     RectF m_effectBounds;
++    RegionF m_effectRegion;
++    std::unordered_map<RenderView *, Region> m_belowDamage;
+ };
+ 
+ }
+--- a/src/scene/backgroundeffectitem.cpp
++++ b/src/scene/backgroundeffectitem.cpp
+@@ -38,6 +38,46 @@
+     updateGeometry();
+ }
+ 
++void BackgroundEffectItem::setEffectRegion(const RegionF &region)
++{
++    m_effectRegion = region;
++    setEffectBoundingRect(region.boundingRect());
++}
++
++RegionF BackgroundEffectItem::effectRegion() const
++{
++    return m_effectRegion;
++}
++
++void BackgroundEffectItem::addBelowDamage(RenderView *view, const Region &deviceDamage)
++{
++    if (deviceDamage.isEmpty()) {
++        return;
++    }
++    auto &entry = m_belowDamage[view];
++    if (entry == Region::infinite() || deviceDamage == Region::infinite()) {
++        entry = Region::infinite();
++    } else {
++        entry |= deviceDamage;
++    }
++}
++
++Region BackgroundEffectItem::takeBelowDamage(RenderView *view)
++{
++    auto it = m_belowDamage.find(view);
++    if (it == m_belowDamage.end()) {
++        return Region();
++    }
++    Region ret = std::move(it->second);
++    it->second = Region();
++    return ret;
++}
++
++void BackgroundEffectItem::clearBelowDamage(RenderView *view)
++{
++    m_belowDamage.erase(view);
++}
++
+ void BackgroundEffectItem::updateGeometry()
+ {
+     setGeometry(m_effectBounds & m_windowItem->windowContainer()->rect());
+--- a/src/scene/workspacescene.cpp
++++ b/src/scene/workspacescene.cpp
+@@ -565,6 +565,9 @@
+     if (delegate->shouldRenderItem(item)) {
+         item->resetRepaints(delegate);
+     }
++    if (auto background = qobject_cast<BackgroundEffectItem *>(item)) {
++        background->addBelowDamage(delegate, Region::infinite());
++    }
+ 
+     const auto childItems = item->childItems();
+     for (Item *childItem : childItems) {
+@@ -586,11 +589,37 @@
+     }
+     if (auto background = qobject_cast<BackgroundEffectItem *>(item)) {
+         const Rect viewRect = view->mapToDeviceCoordinates(item->mapToView(item->rect(), view)).rounded();
+-        if (accumulatedRepaints->intersects(viewRect)) {
+-            *windowRepaints |= viewRect;
+-            *accumulatedRepaints |= viewRect;
+-            if (uint32_t pixels = background->pixelsToExpandRepaintsBelowOpaqueRegions()) {
+-                *forceTranslucent |= accumulatedRepaints->grownBy(QMargins(pixels, pixels, pixels, pixels)) & viewRect;
++        const uint32_t pixels = background->pixelsToExpandRepaintsBelowOpaqueRegions();
++        const int pad = int(std::ceil(pixels * view->scale()));
++
++        Region effectViewRegion;
++        const RegionF effectReg = background->effectRegion();
++        if (!effectReg.isEmpty() && item->parentItem()) {
++            const RegionF mappedRegion = item->parentItem()->mapToView(effectReg, view);
++            for (const RectF &r : mappedRegion.rects()) {
++                const Rect mapped = view->mapToDeviceCoordinates(r).rounded() & viewRect;
++                if (!mapped.isEmpty()) {
++                    effectViewRegion += mapped;
++                }
++            }
++        }
++        if (effectViewRegion.isEmpty()) {
++            effectViewRegion = viewRect;
++        }
++
++        const Region expandedEffectRegion = pad > 0
++            ? effectViewRegion.grownBy(QMargins(pad, pad, pad, pad)) & view->deviceRect()
++            : effectViewRegion;
++        const Region belowDamage = *accumulatedRepaints & expandedEffectRegion;
++        if (!belowDamage.isEmpty()) {
++            background->addBelowDamage(view, belowDamage);
++            const Region blurRepaint = (pad > 0 ? belowDamage.grownBy(QMargins(pad, pad, pad, pad)) : belowDamage) & effectViewRegion;
++            if (!blurRepaint.isEmpty()) {
++                *windowRepaints |= blurRepaint;
++                *accumulatedRepaints |= blurRepaint;
++            }
++            if (pad > 0) {
++                *forceTranslucent |= belowDamage.grownBy(QMargins(pad, pad, pad, pad)) & expandedEffectRegion;
+             }
+         }
+     }
+--- a/src/plugins/blur/blur.h
++++ b/src/plugins/blur/blur.h
+@@ -11,7 +11,9 @@
+ #include "opengl/glutils.h"
+ #include "scene/item.h"
+ 
++#include <QElapsedTimer>
+ #include <QList>
++#include <QTimer>
+ 
+ #include <unordered_map>
+ 
+@@ -26,6 +28,11 @@
+     /// contains not blurred background behind the window, it's cached.
+     std::vector<std::unique_ptr<GLTexture>> textures;
+     std::vector<std::unique_ptr<GLFramebuffer>> framebuffers;
++    Rect cachedBackgroundRect;
++    Region validRegion;
++    bool blurReady = false;
++    QElapsedTimer lastReblurTime;
++    std::unique_ptr<QTimer> settleTimer;
+ };
+ 
+ struct BlurEffectData
+--- a/src/plugins/blur/blur.cpp
++++ b/src/plugins/blur/blur.cpp
+@@ -34,10 +34,12 @@
+ #include <QMatrix4x4>
+ #include <QScreen>
+ #include <QTime>
++#include <QElapsedTimer>
+ #include <QTimer>
+ #include <QWindow>
+ #include <cmath> // for ceil()
+ #include <cstdlib>
++#include <limits>
+ 
+ #include <KConfigGroup>
+ #include <KSharedConfig>
+@@ -259,10 +261,73 @@
+     m_colorMatrix = colorTransformMatrix(BlurConfig::saturation() / 100.0, 1.0);
+     for (auto &[window, data] : m_windows) {
+         data.blurItem->setPixelsToExpandRepaintsBelowOpaqueRegions(m_expandSize);
++        for (auto &[view, render] : data.render) {
++            render.validRegion = Region();
++            render.blurReady = false;
++        }
+     }
+ 
+     // Update all windows for the blur to take effect
+     effects->addRepaintFull();
++}
++
++static RegionF filterDegenerateBlurClusters(const RegionF &region)
++{
++    const auto &rects = region.rects();
++    if (rects.isEmpty()) {
++        return region;
++    }
++    if (rects.size() == 1) {
++        return (rects[0].width() <= 6.0 && rects[0].height() <= 6.0) ? RegionF() : region;
++    }
++
++    // Group touching/nearby rects into connected components and drop isolated
++    // tiny corner-mask specks (<= 6x6 logical px) left over from collapsed
++    // rounded regions, which otherwise inflate backgroundRect to the whole screen
++    // and force huge Dual Kawase footprints for invisible corner pixels.
++    QList<int> parent(rects.size());
++    for (int i = 0; i < rects.size(); ++i) {
++        parent[i] = i;
++    }
++    auto findRoot = [&](int x) {
++        while (parent[x] != x) {
++            parent[x] = parent[parent[x]];
++            x = parent[x];
++        }
++        return x;
++    };
++    for (int i = 0; i < rects.size(); ++i) {
++        const RectF expanded = rects[i].adjusted(-2.0, -2.0, 2.0, 2.0);
++        for (int j = i + 1; j < rects.size(); ++j) {
++            if (expanded.intersects(rects[j])) {
++                const int ri = findRoot(i);
++                const int rj = findRoot(j);
++                if (ri != rj) {
++                    parent[rj] = ri;
++                }
++            }
++        }
++    }
++
++    std::unordered_map<int, RectF> bounds;
++    for (int i = 0; i < rects.size(); ++i) {
++        const int r = findRoot(i);
++        auto it = bounds.find(r);
++        if (it == bounds.end()) {
++            bounds.emplace(r, rects[i]);
++        } else {
++            it->second |= rects[i];
++        }
++    }
++
++    RegionF filtered;
++    for (int i = 0; i < rects.size(); ++i) {
++        const RectF &b = bounds[findRoot(i)];
++        if (b.width() > 6.0 || b.height() > 6.0) {
++            filtered += rects[i];
++        }
++    }
++    return filtered;
+ }
+ 
+ void BlurEffect::updateBlurRegion(EffectWindow *w)
+@@ -296,7 +361,10 @@
+ 
+     if (SurfaceInterface *surface = w->surface()) {
+         if (!surface->blurRegion().isEmpty()) {
+-            content = surface->blurRegion();
++            const RegionF filtered = filterDegenerateBlurClusters(surface->blurRegion());
++            if (!filtered.isEmpty()) {
++                content = filtered;
++            }
+         }
+     }
+ 
+@@ -319,7 +387,7 @@
+             data.blurItem = std::make_unique<BackgroundEffectItem>(w->windowItem());
+         }
+         data.blurItem->setPixelsToExpandRepaintsBelowOpaqueRegions(m_expandSize);
+-        data.blurItem->setEffectBoundingRect(blurRegion(w).boundingRect());
++        data.blurItem->setEffectRegion(blurRegion(w));
+     } else {
+         if (auto it = m_windows.find(w); it != m_windows.end()) {
+             effects->makeOpenGLContextCurrent();
+@@ -367,6 +435,9 @@
+ void BlurEffect::slotViewRemoved(KWin::RenderView *view)
+ {
+     for (auto &[window, data] : m_windows) {
++        if (data.blurItem) {
++            data.blurItem->clearBelowDamage(view);
++        }
+         if (auto it = data.render.find(view); it != data.render.end()) {
+             effects->makeOpenGLContextCurrent();
+             data.render.erase(it);
+@@ -549,6 +620,57 @@
+     return m_noisePass.noiseTexture.get();
+ }
+ 
++static QList<Rect> coalesceBlurRects(const Region &region, const Rect &bounds, int maxRects = 4)
++{
++    QList<Rect> rects;
++    rects.reserve(region.rects().size());
++    for (const Rect &r : region.rects()) {
++        const Rect clipped = r & bounds;
++        if (!clipped.isEmpty()) {
++            rects.append(clipped);
++        }
++    }
++    bool merged = true;
++    while (merged && rects.size() > 1) {
++        merged = false;
++        for (int i = 0; i < rects.size() && !merged; ++i) {
++            for (int j = i + 1; j < rects.size(); ++j) {
++                const Rect u = rects[i] | rects[j];
++                const int64_t sumArea = int64_t(rects[i].width()) * rects[i].height()
++                    + int64_t(rects[j].width()) * rects[j].height();
++                const int64_t uArea = int64_t(u.width()) * u.height();
++                if (uArea <= sumArea + (sumArea >> 2)) {
++                    rects[i] = u;
++                    rects.removeAt(j);
++                    merged = true;
++                    break;
++                }
++            }
++        }
++    }
++    while (rects.size() > maxRects) {
++        int bestI = 0;
++        int bestJ = 1;
++        int64_t bestWaste = std::numeric_limits<int64_t>::max();
++        for (int i = 0; i < rects.size(); ++i) {
++            for (int j = i + 1; j < rects.size(); ++j) {
++                const Rect u = rects[i] | rects[j];
++                const int64_t waste = int64_t(u.width()) * u.height()
++                    - int64_t(rects[i].width()) * rects[i].height()
++                    - int64_t(rects[j].width()) * rects[j].height();
++                if (waste < bestWaste) {
++                    bestWaste = waste;
++                    bestI = i;
++                    bestJ = j;
++                }
++            }
++        }
++        rects[bestI] = rects[bestI] | rects[bestJ];
++        rects.removeAt(bestJ);
++    }
++    return rects;
++}
++
+ void BlurEffect::blur(const RenderTarget &renderTarget, const RenderViewport &viewport, EffectWindow *w, int mask, const Region &deviceRegion, WindowPaintData &data)
+ {
+     auto it = m_windows.find(w);
+@@ -610,6 +732,10 @@
+     if (renderInfo.framebuffers.size() != (m_iterationCount + 1) || renderInfo.textures[0]->size() != backgroundRect.size() || renderInfo.textures[0]->internalFormat() != textureFormat) {
+         renderInfo.framebuffers.clear();
+         renderInfo.textures.clear();
++        renderInfo.cachedBackgroundRect = Rect();
++        renderInfo.validRegion = Region();
++        renderInfo.blurReady = false;
++        renderInfo.lastReblurTime.invalidate();
+ 
+         glClearColor(0, 0, 0, 0);
+         for (size_t i = 0; i <= m_iterationCount; ++i) {
+@@ -634,65 +760,214 @@
+         }
+     }
+ 
+-    // Fetch the pixels behind the shape that is going to be blurred.
+-    const Region dirtyRegion = viewport.mapFromDeviceCoordinatesContained(deviceRegion) & backgroundRect;
+-    for (const Rect &dirtyRect : dirtyRegion.rects()) {
+-        renderInfo.framebuffers[0]->blitFromRenderTarget(renderTarget, viewport, dirtyRect, dirtyRect.translated(-backgroundRect.topLeft()));
+-    }
+-
+-    // Upload the geometry: the first 6 vertices are used when downsampling and upsampling offscreen,
+-    // the remaining vertices are used when rendering on the screen.
++    // Only blit and shade pixels within the Dual Kawase footprint of the actual
++    // blur shape, avoiding full-screen readbacks and shading across the hollow
++    // center of border/edge layer-shell frames.
++    const int mipAlign = 1 << m_iterationCount;
++    const int passPad = m_expandSize + mipAlign;
++    const int blitPad = passPad + mipAlign;
++
++    Region expandedBlurRegion;
++    for (const RectF &shapeRect : blurShape.rects()) {
++        const Rect r = shapeRect.roundedOut().adjusted(-blitPad, -blitPad, blitPad, blitPad) & backgroundRect;
++        if (!r.isEmpty()) {
++            expandedBlurRegion += r;
++        }
++    }
++    if (expandedBlurRegion.isEmpty()) {
++        expandedBlurRegion = backgroundRect;
++    }
++
++    if (renderInfo.cachedBackgroundRect != backgroundRect) {
++        renderInfo.cachedBackgroundRect = backgroundRect;
++        renderInfo.validRegion = Region();
++        renderInfo.blurReady = false;
++        renderInfo.lastReblurTime.invalidate();
++    }
++
++    const bool isTransformed = (mask & (PAINT_SCREEN_TRANSFORMED | PAINT_SCREEN_WITH_TRANSFORMED_WINDOWS | PAINT_WINDOW_TRANSFORMED))
++        || !qFuzzyCompare(data.xScale(), 1.0) || !qFuzzyCompare(data.yScale(), 1.0)
++        || data.xTranslation() != 0 || data.yTranslation() != 0;
++
++    Region belowDeviceDamage = blurInfo.blurItem ? blurInfo.blurItem->takeBelowDamage(m_currentView) : Region::infinite();
++    if (isTransformed) {
++        belowDeviceDamage = Region::infinite();
++    }
++
++    auto mapDeviceToLogicalOut = [&viewport](const Region &devReg) {
++        Region out;
++        for (const Rect &r : devReg.rects()) {
++            const Rect mapped = viewport.mapFromDeviceCoordinates(r).roundedOut();
++            if (!mapped.isEmpty()) {
++                out += mapped;
++            }
++        }
++        return out;
++    };
++
++    Region mappedBelow;
++    if (!belowDeviceDamage.isEmpty()) {
++        mappedBelow = (belowDeviceDamage == Region::infinite())
++            ? backgroundRect
++            : (mapDeviceToLogicalOut(belowDeviceDamage) & backgroundRect);
++        // Evict pixels outside the active blur footprint whenever content beneath them
++        // changes, while preserving untouched cached blur across drawer collapse/expand
++        // and tab height transitions.
++        const Region offBlurChanged = mappedBelow - expandedBlurRegion;
++        if (!offBlurChanged.isEmpty()) {
++            renderInfo.validRegion -= offBlurChanged;
++        }
++    }
++
++    const Region uncached = expandedBlurRegion - renderInfo.validRegion;
++
++    // On high-refresh-rate linear-buffer tiled GPUs, splitting the main framebuffer
++    // mid-frame to read back behind a frosted-glass blur on every single 144 Hz frame
++    // doubles GMEM resolve/reload bandwidth. Pace continuous background-only re-blurs
++    // to ~20 Hz while keeping first-frame, geometry/shape changes, and transforms instant,
++    // and schedule a settle repaint so the final resting backdrop is always exact.
++    constexpr qint64 kMinReblurIntervalMs = 50;
++    const bool mustReblurNow = !renderInfo.blurReady || !uncached.isEmpty() || isTransformed;
++    const bool cooldownActive = !mustReblurNow
++        && renderInfo.lastReblurTime.isValid()
++        && renderInfo.lastReblurTime.elapsed() < kMinReblurIntervalMs;
++
++    Region dirtyBelow;
++    if (!belowDeviceDamage.isEmpty()) {
++        if (cooldownActive && blurInfo.blurItem) {
++            blurInfo.blurItem->addBelowDamage(m_currentView, belowDeviceDamage);
++            const qint64 remaining = std::max<qint64>(1, kMinReblurIntervalMs - renderInfo.lastReblurTime.elapsed());
++            if (!renderInfo.settleTimer) {
++                renderInfo.settleTimer = std::make_unique<QTimer>();
++                renderInfo.settleTimer->setSingleShot(true);
++                QPointer<EffectWindow> weakWin(w);
++                connect(renderInfo.settleTimer.get(), &QTimer::timeout, this, [weakWin]() {
++                    if (weakWin) {
++                        weakWin->addRepaintFull();
++                    }
++                });
++            }
++            if (!renderInfo.settleTimer->isActive()) {
++                renderInfo.settleTimer->start(int(remaining));
++            }
++        } else {
++            dirtyBelow = mappedBelow & expandedBlurRegion;
++        }
++    }
++
++    const Region availableLogical = (deviceRegion == Region::infinite())
++        ? expandedBlurRegion
++        : (mapDeviceToLogicalOut(deviceRegion) & expandedBlurRegion);
++    const Region needBlit = (dirtyBelow | uncached) & availableLogical;
++    const Region deferredDirty = dirtyBelow - needBlit;
++    if (!deferredDirty.isEmpty()) {
++        renderInfo.validRegion -= deferredDirty;
++    }
++
++    const bool needReblur = !renderInfo.blurReady || !needBlit.isEmpty();
++
++    const Rect localBounds(0, 0, backgroundRect.width(), backgroundRect.height());
++    QList<Rect> offscreenRects;
++    if (needReblur) {
++        Region offscreenRegion;
++        if (!renderInfo.blurReady) {
++            offscreenRegion = expandedBlurRegion.translated(-backgroundRect.topLeft()) & localBounds;
++        } else {
++            for (const Rect &r : needBlit.rects()) {
++                const Rect local = r.translated(-backgroundRect.topLeft()).adjusted(-passPad, -passPad, passPad, passPad) & localBounds;
++                if (!local.isEmpty()) {
++                    offscreenRegion += local;
++                }
++            }
++            offscreenRegion &= expandedBlurRegion.translated(-backgroundRect.topLeft());
++        }
++        if (offscreenRegion.isEmpty()) {
++            offscreenRegion = expandedBlurRegion.translated(-backgroundRect.topLeft()) & localBounds;
++        }
++        offscreenRects = coalesceBlurRects(offscreenRegion, localBounds, 4);
++        if (offscreenRects.isEmpty()) {
++            offscreenRects.append(localBounds);
++        }
++    }
++    const int offscreenVertexCount = needReblur ? int(offscreenRects.size() * 6) : 0;
++
++    if (!needBlit.isEmpty()) {
++        const QList<Rect> blitRects = coalesceBlurRects(needBlit, backgroundRect, 4);
++        const OutputTransform transform = renderTarget.texture() ? renderTarget.texture()->contentTransform() : OutputTransform();
++        const bool normal = transform == OutputTransform::Normal;
++        const bool mirrorX = transform == OutputTransform::FlipX;
++        const bool mirrorY = transform == OutputTransform::FlipY;
++        if ((normal || mirrorX || mirrorY) && EglContext::currentContext()->supportsBlits()) {
++            // Hoist the framebuffer bind outside the rect loop so tiled GPUs do not split
++            // into one render pass per dirty rect, and use GL_NEAREST for the pre-blur downscale.
++            GLFramebuffer *dstFbo = renderInfo.framebuffers[0].get();
++            const GLFramebuffer *top = GLFramebuffer::currentFramebuffer();
++            GLFramebuffer::pushFramebuffer(dstFbo);
++            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, dstFbo->handle());
++            glBindFramebuffer(GL_READ_FRAMEBUFFER, top->handle());
++            for (const Rect &dirtyRect : blitRects) {
++                const Rect s = viewport.mapToRenderTarget(dirtyRect);
++                const Rect d = dirtyRect.translated(-backgroundRect.topLeft());
++                if (s.isEmpty() || d.isEmpty()) {
++                    continue;
++                }
++                GLuint srcX0 = s.x();
++                GLuint srcY0 = top->size().height() - (s.y() + s.height());
++                GLuint srcX1 = s.x() + s.width();
++                GLuint srcY1 = top->size().height() - s.y();
++                if (mirrorX) {
++                    std::swap(srcX0, srcX1);
++                }
++                if (mirrorY) {
++                    std::swap(srcY0, srcY1);
++                }
++                const GLuint dstX0 = d.x();
++                const GLuint dstY0 = dstFbo->size().height() - (d.y() + d.height());
++                const GLuint dstX1 = d.x() + d.width();
++                const GLuint dstY1 = dstFbo->size().height() - d.y();
++                glBlitFramebuffer(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, GL_COLOR_BUFFER_BIT, GL_NEAREST);
++            }
++            GLFramebuffer::popFramebuffer();
++        } else {
++            for (const Rect &dirtyRect : blitRects) {
++                renderInfo.framebuffers[0]->blitFromRenderTarget(renderTarget, viewport, dirtyRect, dirtyRect.translated(-backgroundRect.topLeft()));
++            }
++        }
++        renderInfo.validRegion |= needBlit;
++    }
++
++    // Upload the geometry: the first offscreenVertexCount vertices are used when downsampling
++    // and upsampling offscreen (if needed), the remaining vertices are used onscreen.
+     GLVertexBuffer *vbo = GLVertexBuffer::streamingBuffer();
+     vbo->reset();
+     vbo->setAttribLayout(std::span(GLVertexBuffer::GLVertex2DLayout), sizeof(GLVertex2D));
+ 
+     const int vertexCount = effectiveShape.size() * 6;
+-    if (auto result = vbo->map<GLVertex2D>(6 + vertexCount)) {
++    if (auto result = vbo->map<GLVertex2D>(offscreenVertexCount + vertexCount)) {
+         auto map = *result;
+ 
+         size_t vboIndex = 0;
+ 
+-        // The geometry that will be blurred offscreen, in logical pixels.
+-        {
+-            const RectF localRect = RectF(0, 0, backgroundRect.width(), backgroundRect.height());
+-
+-            const float x0 = localRect.left();
+-            const float y0 = localRect.top();
+-            const float x1 = localRect.right();
+-            const float y1 = localRect.bottom();
+-
+-            const float u0 = x0 / backgroundRect.width();
+-            const float v0 = 1.0f - y0 / backgroundRect.height();
+-            const float u1 = x1 / backgroundRect.width();
+-            const float v1 = 1.0f - y1 / backgroundRect.height();
+-
+-            // first triangle
+-            map[vboIndex++] = GLVertex2D{
+-                .position = QVector2D(x0, y0),
+-                .texcoord = QVector2D(u0, v0),
+-            };
+-            map[vboIndex++] = GLVertex2D{
+-                .position = QVector2D(x1, y1),
+-                .texcoord = QVector2D(u1, v1),
+-            };
+-            map[vboIndex++] = GLVertex2D{
+-                .position = QVector2D(x0, y1),
+-                .texcoord = QVector2D(u0, v1),
+-            };
+-
+-            // second triangle
+-            map[vboIndex++] = GLVertex2D{
+-                .position = QVector2D(x0, y0),
+-                .texcoord = QVector2D(u0, v0),
+-            };
+-            map[vboIndex++] = GLVertex2D{
+-                .position = QVector2D(x1, y0),
+-                .texcoord = QVector2D(u1, v0),
+-            };
+-            map[vboIndex++] = GLVertex2D{
+-                .position = QVector2D(x1, y1),
+-                .texcoord = QVector2D(u1, v1),
+-            };
++        if (needReblur) {
++            for (const Rect &r : offscreenRects) {
++                const float x0 = r.left();
++                const float y0 = r.top();
++                const float x1 = r.right();
++                const float y1 = r.bottom();
++
++                const float u0 = x0 / backgroundRect.width();
++                const float v0 = 1.0f - y0 / backgroundRect.height();
++                const float u1 = x1 / backgroundRect.width();
++                const float v1 = 1.0f - y1 / backgroundRect.height();
++
++                map[vboIndex++] = GLVertex2D{.position = QVector2D(x0, y0), .texcoord = QVector2D(u0, v0)};
++                map[vboIndex++] = GLVertex2D{.position = QVector2D(x1, y1), .texcoord = QVector2D(u1, v1)};
++                map[vboIndex++] = GLVertex2D{.position = QVector2D(x0, y1), .texcoord = QVector2D(u0, v1)};
++
++                map[vboIndex++] = GLVertex2D{.position = QVector2D(x0, y0), .texcoord = QVector2D(u0, v0)};
++                map[vboIndex++] = GLVertex2D{.position = QVector2D(x1, y0), .texcoord = QVector2D(u1, v0)};
++                map[vboIndex++] = GLVertex2D{.position = QVector2D(x1, y1), .texcoord = QVector2D(u1, v1)};
++            }
+         }
+ 
+         // The geometry that will be painted on screen, in device pixels.
+@@ -707,33 +982,13 @@
+             const float u1 = x1 / scaledBackgroundRect.width();
+             const float v1 = 1.0f - y1 / scaledBackgroundRect.height();
+ 
+-            // first triangle
+-            map[vboIndex++] = GLVertex2D{
+-                .position = QVector2D(x0, y0),
+-                .texcoord = QVector2D(u0, v0),
+-            };
+-            map[vboIndex++] = GLVertex2D{
+-                .position = QVector2D(x1, y1),
+-                .texcoord = QVector2D(u1, v1),
+-            };
+-            map[vboIndex++] = GLVertex2D{
+-                .position = QVector2D(x0, y1),
+-                .texcoord = QVector2D(u0, v1),
+-            };
+-
+-            // second triangle
+-            map[vboIndex++] = GLVertex2D{
+-                .position = QVector2D(x0, y0),
+-                .texcoord = QVector2D(u0, v0),
+-            };
+-            map[vboIndex++] = GLVertex2D{
+-                .position = QVector2D(x1, y0),
+-                .texcoord = QVector2D(u1, v0),
+-            };
+-            map[vboIndex++] = GLVertex2D{
+-                .position = QVector2D(x1, y1),
+-                .texcoord = QVector2D(u1, v1),
+-            };
++            map[vboIndex++] = GLVertex2D{.position = QVector2D(x0, y0), .texcoord = QVector2D(u0, v0)};
++            map[vboIndex++] = GLVertex2D{.position = QVector2D(x1, y1), .texcoord = QVector2D(u1, v1)};
++            map[vboIndex++] = GLVertex2D{.position = QVector2D(x0, y1), .texcoord = QVector2D(u0, v1)};
++
++            map[vboIndex++] = GLVertex2D{.position = QVector2D(x0, y0), .texcoord = QVector2D(u0, v0)};
++            map[vboIndex++] = GLVertex2D{.position = QVector2D(x1, y0), .texcoord = QVector2D(u1, v0)};
++            map[vboIndex++] = GLVertex2D{.position = QVector2D(x1, y1), .texcoord = QVector2D(u1, v1)};
+         }
+ 
+         vbo->unmap();
+@@ -744,69 +999,76 @@
+ 
+     vbo->bindArrays();
+ 
+-    // The downsample pass of the dual Kawase algorithm: the background will be scaled down 50% every iteration.
+-    {
+-        ShaderManager::instance()->pushShader(m_downsamplePass.shader.get());
+-
+-        QMatrix4x4 projectionMatrix;
+-        projectionMatrix.ortho(QRectF(0.0, 0.0, backgroundRect.width(), backgroundRect.height()));
+-
+-        m_downsamplePass.shader->setUniform(m_downsamplePass.mvpMatrixLocation, projectionMatrix);
+-        m_downsamplePass.shader->setUniform(m_downsamplePass.offsetLocation, float(m_offset));
+-
+-        for (size_t i = 1; i < renderInfo.framebuffers.size(); ++i) {
+-            const auto &read = renderInfo.framebuffers[i - 1];
+-            const auto &draw = renderInfo.framebuffers[i];
+-
+-            const QVector2D halfpixel(0.5 / read->colorAttachment()->width(),
+-                                      0.5 / read->colorAttachment()->height());
+-            m_downsamplePass.shader->setUniform(m_downsamplePass.halfpixelLocation, halfpixel);
+-
+-            read->colorAttachment()->bind();
+-
+-            GLFramebuffer::pushFramebuffer(draw.get());
+-            vbo->draw(GL_TRIANGLES, 0, 6);
+-        }
+-
+-        ShaderManager::instance()->popShader();
+-    }
+-
+-    // The upsample pass of the dual Kawase algorithm: the background will be scaled up 200% every iteration.
+-    {
+-        ShaderManager::instance()->pushShader(m_upsamplePass.shader.get());
+-
+-        QMatrix4x4 projectionMatrix;
+-        projectionMatrix.ortho(QRectF(0.0, 0.0, backgroundRect.width(), backgroundRect.height()));
+-
+-        m_upsamplePass.shader->setUniform(m_upsamplePass.mvpMatrixLocation, projectionMatrix);
+-        m_upsamplePass.shader->setUniform(m_upsamplePass.offsetLocation, float(m_offset));
+-
+-        for (size_t i = renderInfo.framebuffers.size() - 1; i > 1; --i) {
+-            GLFramebuffer::popFramebuffer();
+-            const auto &read = renderInfo.framebuffers[i];
+-
+-            const QVector2D halfpixel(0.5 / read->colorAttachment()->width(),
+-                                      0.5 / read->colorAttachment()->height());
+-            m_upsamplePass.shader->setUniform(m_upsamplePass.halfpixelLocation, halfpixel);
+-
+-            read->colorAttachment()->bind();
+-
+-            vbo->draw(GL_TRIANGLES, 0, 6);
+-        }
+-
+-        ShaderManager::instance()->popShader();
++    if (needReblur) {
++        // The downsample pass of the dual Kawase algorithm: the background will be scaled down 50% every iteration.
++        {
++            ShaderManager::instance()->pushShader(m_downsamplePass.shader.get());
++
++            QMatrix4x4 projectionMatrix;
++            projectionMatrix.ortho(QRectF(0.0, 0.0, backgroundRect.width(), backgroundRect.height()));
++
++            m_downsamplePass.shader->setUniform(m_downsamplePass.mvpMatrixLocation, projectionMatrix);
++            m_downsamplePass.shader->setUniform(m_downsamplePass.offsetLocation, float(m_offset));
++
++            for (size_t i = 1; i < renderInfo.framebuffers.size(); ++i) {
++                const auto &read = renderInfo.framebuffers[i - 1];
++                const auto &draw = renderInfo.framebuffers[i];
++
++                const QVector2D halfpixel(0.5 / read->colorAttachment()->width(),
++                                          0.5 / read->colorAttachment()->height());
++                m_downsamplePass.shader->setUniform(m_downsamplePass.halfpixelLocation, halfpixel);
++
++                read->colorAttachment()->bind();
++
++                GLFramebuffer::pushFramebuffer(draw.get());
++                vbo->draw(GL_TRIANGLES, 0, offscreenVertexCount);
++            }
++
++            ShaderManager::instance()->popShader();
++        }
++
++        // The upsample pass of the dual Kawase algorithm: the background will be scaled up 200% every iteration.
++        {
++            ShaderManager::instance()->pushShader(m_upsamplePass.shader.get());
++
++            QMatrix4x4 projectionMatrix;
++            projectionMatrix.ortho(QRectF(0.0, 0.0, backgroundRect.width(), backgroundRect.height()));
++
++            m_upsamplePass.shader->setUniform(m_upsamplePass.mvpMatrixLocation, projectionMatrix);
++            m_upsamplePass.shader->setUniform(m_upsamplePass.offsetLocation, float(m_offset));
++
++            for (size_t i = renderInfo.framebuffers.size() - 1; i > 1; --i) {
++                GLFramebuffer::popFramebuffer();
++                const auto &read = renderInfo.framebuffers[i];
++
++                const QVector2D halfpixel(0.5 / read->colorAttachment()->width(),
++                                          0.5 / read->colorAttachment()->height());
++                m_upsamplePass.shader->setUniform(m_upsamplePass.halfpixelLocation, halfpixel);
++
++                read->colorAttachment()->bind();
++
++                vbo->draw(GL_TRIANGLES, 0, offscreenVertexCount);
++            }
++
++            ShaderManager::instance()->popShader();
++        }
++
++        GLFramebuffer::popFramebuffer();
++        renderInfo.blurReady = true;
++        renderInfo.lastReblurTime.restart();
++        if (renderInfo.settleTimer) {
++            renderInfo.settleTimer->stop();
++        }
+     }
+ 
+     const float modulation = opacity * opacity;
++    const auto &read = renderInfo.framebuffers[1];
+ 
+     if (const BorderRadius cornerRadius = w->window()->borderRadius(); !cornerRadius.isNull()) {
+         ShaderManager::instance()->pushShader(m_roundedOnscreenPass.shader.get());
+ 
+         QMatrix4x4 projectionMatrix = viewport.projectionMatrix();
+         projectionMatrix.translate(scaledBackgroundRect.x(), scaledBackgroundRect.y());
+-
+-        GLFramebuffer::popFramebuffer();
+-        const auto &read = renderInfo.framebuffers[1];
+ 
+         const QVector2D halfpixel(0.5 / read->colorAttachment()->width(),
+                                   0.5 / read->colorAttachment()->height());
+@@ -836,7 +1098,7 @@
+         glEnable(GL_BLEND);
+         glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+ 
+-        vbo->draw(GL_TRIANGLES, 6, vertexCount);
++        vbo->draw(GL_TRIANGLES, offscreenVertexCount, vertexCount);
+ 
+         glDisable(GL_BLEND);
+ 
+@@ -846,9 +1108,6 @@
+ 
+         QMatrix4x4 projectionMatrix = viewport.projectionMatrix();
+         projectionMatrix.translate(scaledBackgroundRect.x(), scaledBackgroundRect.y());
+-
+-        GLFramebuffer::popFramebuffer();
+-        const auto &read = renderInfo.framebuffers[1];
+ 
+         const QVector2D halfpixel(0.5 / read->colorAttachment()->width(),
+                                   0.5 / read->colorAttachment()->height());
+@@ -866,7 +1125,7 @@
+             glBlendFunc(GL_CONSTANT_ALPHA, GL_ONE_MINUS_CONSTANT_ALPHA);
+         }
+ 
+-        vbo->draw(GL_TRIANGLES, 6, vertexCount);
++        vbo->draw(GL_TRIANGLES, offscreenVertexCount, vertexCount);
+ 
+         if (modulation < 1.0) {
+             glDisable(GL_BLEND);
+@@ -897,7 +1156,7 @@
+ 
+             noiseTexture->bind();
+ 
+-            vbo->draw(GL_TRIANGLES, 6, vertexCount);
++            vbo->draw(GL_TRIANGLES, offscreenVertexCount, vertexCount);
+ 
+             ShaderManager::instance()->popShader();
+         }

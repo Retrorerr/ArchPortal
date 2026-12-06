@@ -85,16 +85,14 @@ void AnlandOutput::present(const std::shared_ptr<OutputFrame> &frame)
 #endif
 
     // The layer created a fence for the GPU work it just submitted; it belongs to
-    // this frame's commit, so collect it before the backend submits.
+    // this frame's commit, so collect it before the backend submits. Even when
+    // rendered is false (REFRESH_DONE_SKIPPED), forward any defense-in-depth
+    // fence so cancelBuffer keeps the dma-buf fenced until GPU writes finish.
     bool rendered = false;
     int fence = -1;
     if (m_eglLayer) {
         rendered = m_eglLayer->takeFrameRendered();
         fence = m_eglLayer->takePendingFence();
-        if (!rendered && fence >= 0) {
-            close(fence);
-            fence = -1;
-        }
     }
 
     const bool handedToConsumer = m_backend->presentFrame(fence, rendered);
@@ -277,6 +275,7 @@ void AnlandOutput::reconfigure(const QSize &newSize, OutputTransform transform)
 
 void AnlandOutput::onInitialTargetReady()
 {
+    resumeRendering();
     if (m_eglLayer) {
         m_eglLayer->addDeviceRepaint(Region::infinite());
     }

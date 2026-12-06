@@ -968,7 +968,9 @@ void AnlandBackend::onReconnectTimer()
     // has the camera disabled it simply never registers the service and never replies,
     // so this is a harmless no-op in that case.
     anland_device_request_resources(m_device, ANLAND_DEVICE_SERVICE_CAMERA, nullptr);
-    m_outputs[0]->resumeRendering();
+    // Keep rendering inhibited until the first RENDER_TARGET_READY arrives
+    // (onInitialTargetReady() resumes rendering and arms the initial repaint),
+    // so KWin never composites before a consumer buffer is selected.
     if (layer) {
         #ifdef ANLAND_KWIN_66
                     layer->addDeviceRepaint(Region::infinite());
