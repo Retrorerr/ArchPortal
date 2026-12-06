@@ -1,0 +1,120 @@
+# Maintainer: Portal / ArchPortal
+# Arch Linux ARM Quickshell rebuilt against the current Qt 6 release with exact
+# Qt private API pins, so ALARM Qt updates hold `pacman -Syu` until rebuilt
+# instead of crashing on a Qt private ABI mismatch.
+# pkgrel is a floor: CI publishes the next pkgrel above the live [portal] one.
+
+pkgname=quickshell
+pkgver=0.3.2
+pkgrel=1.1
+pkgdesc='Flexible toolkit for making desktop shells with QtQuick (Portal Qt-pinned build)'
+arch=('aarch64')
+url='https://quickshell.org'
+license=('LGPL-3.0-only')
+depends=(
+  cpptrace
+  glibc
+  hicolor-icon-theme
+  jemalloc
+  libdrm
+  libgcc
+  libglvnd
+  libpipewire
+  libstdc++
+  libxcb
+  mesa
+  pam
+  polkit
+  qt6-base
+  qt6-declarative
+  qt6-svg
+  qt6-wayland
+  wayland
+)
+makedepends=(
+  cli11
+  cmake
+  ninja
+  pkgconf
+  qt6-shadertools
+  spirv-tools
+  wayland-protocols
+)
+options=(!debug)
+source=(
+  "${pkgname}-${pkgver}.tar.gz::https://github.com/quickshell-mirror/quickshell/archive/refs/tags/v${pkgver}.tar.gz"
+)
+sha256sums=(
+  '946a27e2a276917a03c1079e5c60971af84ece73088c3661dee455d92eb420f7'
+)
+
+build() {
+  cmake -B build -S "$srcdir/$pkgname-$pkgver" -G Ninja \
+    -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+    -DCMAKE_INSTALL_PREFIX=/usr \
+    -DDISTRIBUTOR="Portal (ArchPortal)" \
+    -DINSTALL_QML_PREFIX=lib/qt6/qml
+  cmake --build build --parallel "${JOBS:-$(nproc)}"
+}
+
+_soname_depends() {
+  local _so _dep _added=0 _sonames=()
+  mapfile -t _sonames < <(
+    { find "$pkgdir" -type f -exec readelf -d {} + 2>/dev/null || :; } |
+      sed -n 's/.*(NEEDED).*\[\(.*\)\]$/\1/p' | sort -u
+  )
+  for _so in "${_sonames[@]}"; do
+    [[ $_so =~ ^(.+\.so)\.([0-9][0-9.]*)$ ]] || continue
+    [[ -e $pkgdir/usr/lib/$_so ]] && continue
+    _dep="${BASH_REMATCH[1]}=${BASH_REMATCH[2]}-64"
+    if pacman -T "$_dep" >/dev/null; then
+      _depend "$_dep"
+      _added=$((_added + 1))
+    fi
+  done
+  echo "$pkgname: $_added soname dependencies"
+  if [[ ${1-} == required ]] && ((_added == 0)); then
+    error "$pkgname links no library with a versioned soname; the readelf scan is broken"
+    return 1
+  fi
+}
+
+_depend() {
+  depends+=("$@")
+}
+
+package() {
+  DESTDIR="$pkgdir" cmake --install build
+
+  # Quickshell links Qt private APIs (Qt6QuickPrivate, Qt6WaylandClientPrivate,
+  # Qt6GuiPrivate, Qt6CorePrivate). Pin every package whose library it imports
+  # Qt_6_PRIVATE_API from so a Qt patch bump triggers an automatic rebuild.
+  local _lib _pkg _ver _libs=() _pkgs=()
+  mapfile -t _libs < <(
+    { find "$pkgdir" -type f -exec readelf -V -W {} + 2>/dev/null || :; } |
+      awk '/^Version needs section/ {needs = 1}
+           /^Version (symbols|definition) section/ {needs = 0}
+           needs && /File: / {lib = $5}
+           needs && /Name: Qt_[0-9._]*PRIVATE_API/ {print lib}' |
+      sort -u
+  )
+  if ((${#_libs[@]} == 0)); then
+    error "found no Qt private API use in quickshell; the readelf scan is broken"
+    return 1
+  fi
+  for _lib in "${_libs[@]}"; do
+    if ! _pkg="$(pacman -Qqo "/usr/lib/$_lib")"; then
+      error "no installed package owns /usr/lib/$_lib"
+      return 1
+    fi
+    _pkgs+=("$_pkg")
+  done
+  mapfile -t _pkgs < <(printf '%s\n' "${_pkgs[@]}" | sort -u)
+  for _pkg in "${_pkgs[@]}"; do
+    _ver="$(pacman -Q "$_pkg" | awk '{print $2}')"
+    _depend "$_pkg=${_ver%-*}"
+    echo "Pinning $_pkg=${_ver%-*} (Qt private API)"
+  done
+
+  _soname_depends required || return 1
+}

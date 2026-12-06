@@ -237,6 +237,43 @@ error: failed to prepare transaction (could not satisfy dependencies)
     def test_source_tag(self):
         self.assertEqual(pr.source_tag("mesa", "1:27.0.0-93.1"), "pkg/mesa/1_27.0.0-93.1")
 
+    def test_check_sonames_accepts_package_private_usr_lib_subdirs(self):
+        pkg = pr.Package(
+            name="caelestia-kde",
+            base="caelestia-kde",
+            version="2.7.6-1.1",
+            path=Path("caelestia-kde-2.7.6-1.1-aarch64.pkg.tar.zst"),
+            builddate=1000,
+            depends=[],
+            makedepends=[],
+            provides=[],
+            conflicts=[],
+            installed={},
+            needed={
+                "libc.so.6": ["usr/bin/caelestia"],
+                "libm3shapes.so": ["usr/lib/qt6/qml/M3Shapes/libm3shapesplugin.so"],
+                "libmissing.so.1": ["usr/bin/caelestia"],
+            },
+            files=[
+                "usr/bin/caelestia",
+                "usr/lib/qt6/qml/M3Shapes/libm3shapes.so",
+                "usr/lib/qt6/qml/M3Shapes/libm3shapesplugin.so",
+            ],
+        )
+        alarm_files = {
+            "core": {
+                "glibc": pr.RepoPkg(
+                    name="glibc", version="2.43-1", repo="core", fields={},
+                    files=["usr/lib/libc.so.6"],
+                )
+            }
+        }
+        missing = pr.check_sonames([pkg], alarm_files)
+        self.assertEqual(
+            missing,
+            {"caelestia-kde": ["caelestia-kde: libmissing.so.1 (needed by usr/bin/caelestia) is no longer shipped"]},
+        )
+
 
 class Fixture:
     """A small [portal] + ALARM world with kwin, mesa and their inputs."""

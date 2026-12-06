@@ -63,7 +63,7 @@ MIN_PACKAGES = {"core": 100, "extra": 1000}
 # series, e.g. Plasma 6.8 -> 6.9, is built and gated but held until a person
 # publishes it). Anything else: open an issue, since the source cannot be
 # moved mechanically (mesa follows a lfdevs fork tag, fakeroot a git tag).
-REBASE_POLICY = {"kwin": "auto", "xorg-xwayland": "auto"}
+REBASE_POLICY = {"kwin": "auto", "xorg-xwayland": "auto", "quickshell": "auto"}
 MANUAL_REBASE_HINT = {
     "mesa": "mesa is built from a lfdevs/mesa-for-android-container tag; move the source to a fork tag based on the new release",
     "fakeroot": "fakeroot is built from an eworm-de/fakeroot tag; move the source tag by hand",
@@ -862,8 +862,14 @@ def check_sonames(packages: list[Package], files: dict[str, dict[str, RepoPkg]])
                 shipped.add(path[8:])
     out: dict[str, list[str]] = {}
     for pkg in packages:
+        own_libs: set[str] = set()
+        for path in pkg.files:
+            if path.startswith("usr/lib/"):
+                base = path.rsplit("/", 1)[-1]
+                if base and ".so" in base:
+                    own_libs.add(base)
         for soname, users in sorted(pkg.needed.items()):
-            if soname in shipped:
+            if soname in shipped or soname in own_libs:
                 continue
             where = users[0] if len(users) == 1 else f"{users[0]} and {len(users) - 1} more"
             out.setdefault(pkg.name, []).append(f"{pkg.name}: {soname} (needed by {where}) is no longer shipped")

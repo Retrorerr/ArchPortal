@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       packages:
-        description: 'Comma-separated packages to build (all or subset of xorg-xwayland,kwin,mesa,fakeroot,yay,gtk2)'
+        description: 'Comma-separated packages to build (all or subset of xorg-xwayland,kwin,mesa,fakeroot,yay,gtk2,quickshell,caelestia-kde)'
         required: false
         default: 'all'
       publish_from_run:
@@ -36,7 +36,7 @@ jobs:
               return;
             }
             const raw = (context.payload.inputs?.packages || 'all').trim();
-            const all = ['xorg-xwayland', 'kwin', 'mesa', 'fakeroot', 'yay', 'gtk2'];
+            const all = ['xorg-xwayland', 'kwin', 'mesa', 'fakeroot', 'yay', 'gtk2', 'quickshell', 'caelestia-kde'];
             const list = raw === 'all' || !raw
               ? all
               : raw.split(',').map(s => s.trim()).filter(Boolean);

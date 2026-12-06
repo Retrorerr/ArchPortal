@@ -1,0 +1,205 @@
+# Maintainer: Portal / ArchPortal
+# Unmodified upstream Caelestia KDE shell + KWin workspace tracker effect for
+# Portal Arch Linux ARM workspaces.
+# pkgrel is a floor: CI publishes the next pkgrel above the live [portal] one.
+
+pkgname=caelestia-kde
+pkgver=2.7.6
+pkgrel=1.1
+_m3shapes_rev=bdc327b29f95394a732baf3c9b19658ba23755b6
+pkgdesc='The Caelestia desktop shell, ported to KDE Plasma 6 (Portal build)'
+arch=('aarch64')
+url='https://github.com/caelestia-kde/caelestia'
+license=('GPL-3.0-or-later')
+depends=(
+  aubio
+  bash
+  cliphist
+  icu
+  inotify-tools
+  jq
+  kconfig
+  kcoreaddons
+  kglobalaccel
+  kglobalacceld
+  kguiaddons
+  kpipewire
+  krunner
+  kwin
+  kwindowsystem
+  libpipewire
+  libqalculate
+  libx11
+  libxkbcommon
+  lm_sensors
+  matugen
+  networkmanager-qt
+  openssl
+  plasma-workspace
+  protobuf
+  pulseaudio-qt
+  python
+  qt6-5compat
+  qt6-base
+  qt6-declarative
+  qt6-imageformats
+  qt6-multimedia
+  qt6-svg
+  qt6-wayland
+  quickshell
+  ttf-cascadia-code-nerd
+  ttf-jetbrains-mono-nerd
+  ttf-material-symbols-variable
+  wayland
+  wl-clipboard
+)
+makedepends=(
+  cmake
+  extra-cmake-modules
+  kwin
+  ninja
+  qt6-shadertools
+  qt6-tools
+  vulkan-headers
+)
+optdepends=(
+  'adw-gtk-theme: GTK3/4 theming'
+  'fastfetch: system info widget/CLI'
+  'spectacle: screenshots'
+)
+provides=('caelestia-shell')
+conflicts=('caelestia-shell' 'caelestia-shell-git')
+options=(!debug !strip)
+source=(
+  "${pkgname}-v${pkgver}.tar.gz::https://github.com/caelestia-kde/caelestia/releases/download/v${pkgver}/${pkgname}-v${pkgver}.tar.gz"
+  "m3shapes-${_m3shapes_rev}.tar.gz::https://github.com/soramanew/m3shapes/archive/${_m3shapes_rev}.tar.gz"
+  "Rubik-VariableFont_wght.ttf::https://github.com/google/fonts/raw/main/ofl/rubik/Rubik%5Bwght%5D.ttf"
+)
+noextract=('Rubik-VariableFont_wght.ttf')
+sha256sums=(
+  '71bafd563ab3ab28b2d9de872656f9d64878f811ae2a059bf6ca3031ec9c084c'
+  '5ddc5641a51154d6f0aebc072b4c1e5cd161d0137ae7aafc9d9cb84c59a17d06'
+  '1b3a7437ba2af80e465e773ed60c5036d1ba6ace492d89046dbcf18fb31e4e88'
+)
+
+build() {
+  local _src
+  if [[ -d "$srcdir/$pkgname-$pkgver" ]]; then
+    _src="$srcdir/$pkgname-$pkgver"
+  else
+    _src="$srcdir/caelestia-$pkgver"
+  fi
+  cd "$_src"
+
+  cmake -B build -S shell -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX=/ \
+    -DVERSION="$pkgver" \
+    -DINSTALL_DATADIR=usr/share/caelestia \
+    -DCAELESTIA_PACKAGE=ON \
+    -DCAELESTIA_OFFLINE=ON \
+    -DCAELESTIA_M3SHAPES_SOURCE_DIR="$srcdir/m3shapes-${_m3shapes_rev}" \
+    -DREQUIRE_CAVA=OFF \
+    -DDISTRIBUTOR="Portal (ArchPortal)"
+  cmake --build build --parallel "${JOBS:-$(nproc)}"
+
+  cmake -B effect-build -S shell/kwin-effects/workspace-tracker -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX=/usr
+  cmake --build effect-build --parallel "${JOBS:-$(nproc)}"
+}
+
+_soname_depends() {
+  local _so _dep _added=0 _sonames=()
+  mapfile -t _sonames < <(
+    { find "$pkgdir/usr/bin" "$pkgdir/usr/lib" -type f -exec readelf -d {} + 2>/dev/null || :; } |
+      sed -n 's/.*(NEEDED).*\[\(.*\)\]$/\1/p' | sort -u
+  )
+  for _so in "${_sonames[@]}"; do
+    [[ $_so =~ ^(.+\.so)\.([0-9][0-9.]*)$ ]] || continue
+    [[ -n "$(find "$pkgdir/usr/lib" -name "$_so" -print -quit 2>/dev/null)" ]] && continue
+    _dep="${BASH_REMATCH[1]}=${BASH_REMATCH[2]}-64"
+    if pacman -T "$_dep" >/dev/null; then
+      _depend "$_dep"
+      _added=$((_added + 1))
+    fi
+  done
+  echo "$pkgname: $_added soname dependencies"
+  if [[ ${1-} == required ]] && ((_added == 0)); then
+    error "$pkgname links no library with a versioned soname; the readelf scan is broken"
+    return 1
+  fi
+}
+
+_depend() {
+  depends+=("$@")
+}
+
+package() {
+  local _src
+  if [[ -d "$srcdir/$pkgname-$pkgver" ]]; then
+    _src="$srcdir/$pkgname-$pkgver"
+  else
+    _src="$srcdir/caelestia-$pkgver"
+  fi
+  cd "$_src"
+
+  DESTDIR="$pkgdir" cmake --install build
+  DESTDIR="$pkgdir" cmake --install effect-build
+
+  install -Dm644 "$srcdir/Rubik-VariableFont_wght.ttf" \
+    "$pkgdir/usr/share/fonts/TTF/Rubik-VariableFont_wght.ttf"
+  if [[ -f LICENSE ]]; then
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  elif [[ -f shell/LICENSE ]]; then
+    install -Dm644 shell/LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  fi
+
+  # Strip only compiled binaries and shared libraries (skipping the thousands
+  # of SVG icons and QML files under /etc/xdg/quickshell/caelestia).
+  find "$pkgdir/usr/bin" "$pkgdir/usr/lib" -type f -exec strip --strip-unneeded {} + 2>/dev/null || true
+
+  # kwin_workspace_tracker.so links KWin::kwin (Plasma series ABI): accept only
+  # the Plasma series this package was built against so a KWin series bump holds
+  # pacman -Syu until caelestia-kde is rebuilt.
+  local _ver _epoch='' _major _minor
+  _ver="$(pacman -Q kwin | awk '{print $2}')"
+  _ver="${_ver%-*}"
+  if [[ $_ver == *:* ]]; then
+    _epoch="${_ver%%:*}:"
+    _ver="${_ver#*:}"
+  fi
+  _major="${_ver%%.*}"
+  _minor="$(cut -d. -f2 <<<"$_ver")"
+  if ! [[ $_major =~ ^[0-9]+$ && $_minor =~ ^[0-9]+$ ]]; then
+    error "cannot read the Plasma series from kwin $_ver"
+    return 1
+  fi
+  _depend "kwin>=$_epoch$_major.$_minor" "kwin<$_epoch$_major.$((_minor + 1))"
+
+  # Pin any Qt private API packages if linked.
+  local _lib _pkg _libs=() _pkgs=()
+  mapfile -t _libs < <(
+    { find "$pkgdir/usr/bin" "$pkgdir/usr/lib" -type f -exec readelf -V -W {} + 2>/dev/null || :; } |
+      awk '/^Version needs section/ {needs = 1}
+           /^Version (symbols|definition) section/ {needs = 0}
+           needs && /File: / {lib = $5}
+           needs && /Name: Qt_[0-9._]*PRIVATE_API/ {print lib}' |
+      sort -u
+  )
+  for _lib in "${_libs[@]}"; do
+    if _pkg="$(pacman -Qqo "/usr/lib/$_lib")"; then
+      _pkgs+=("$_pkg")
+    fi
+  done
+  if ((${#_pkgs[@]} > 0)); then
+    mapfile -t _pkgs < <(printf '%s\n' "${_pkgs[@]}" | sort -u)
+    for _pkg in "${_pkgs[@]}"; do
+      _ver="$(pacman -Q "$_pkg" | awk '{print $2}')"
+      _depend "$_pkg=${_ver%-*}"
+      echo "Pinning $_pkg=${_ver%-*} (Qt private API)"
+    done
+  fi
+
+  _soname_depends required || return 1
+}
