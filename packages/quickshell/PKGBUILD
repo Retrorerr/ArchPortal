@@ -38,6 +38,7 @@ makedepends=(
   pkgconf
   qt6-shadertools
   spirv-tools
+  vulkan-headers
   wayland-protocols
 )
 options=(!debug)

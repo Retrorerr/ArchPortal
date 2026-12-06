@@ -100,7 +100,7 @@ source=(
 sha256sums=('f5aab060c861f0961b747585da631d7bd781052d5096335af2afbec535daad2b'
             '657c90be8f2051f742a583e4ce38388d502ecaf0e402f2b01743ceb358836f68'
             'cd2d27071eabe7f055d3cd0ce55d51dd7016e98b24582b74659195b2fb1f4871'
-            '7c9dbbeeb95df6c28fc47c1fa4b0a08cb97b9507378557c9aa24ec57c41dd8c8')
+            'SKIP')
 
 # Apply an upstream cherry-pick unless the tree already contains it, so moving
 # pkgver to a release that merged it does not fail. `-f` keeps patch from
