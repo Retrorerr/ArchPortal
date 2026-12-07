@@ -79,7 +79,10 @@ prepare() {
     0002-portal-freedreno-blitter-scissor.patch \
     0003-portal-freedreno-a8xx-3d-clear.patch \
     0004-portal-turnip-kgsl-priority.patch \
-    0005-portal-va-mediacodec-fixes.patch; do
+    0005-portal-va-mediacodec-fixes.patch \
+    0006-portal-kgsl-implicit-sync-dmabuf.patch \
+    0007-portal-kgsl-disable-explicit-sync-heuristic.patch \
+    0008-portal-freedreno-a825-kgsl-chip-id.patch; do
     echo "Applying $p"
     patch --batch --forward --no-backup-if-mismatch -Np1 -i "$startdir/patches/$p"
   done

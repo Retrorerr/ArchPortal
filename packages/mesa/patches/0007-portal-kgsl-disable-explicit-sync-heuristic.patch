@@ -1,0 +1,15 @@
+--- a/src/freedreno/drm/kgsl/kgsl_device.c
++++ b/src/freedreno/drm/kgsl/kgsl_device.c
+@@ -34,6 +34,12 @@
+     util_queue_init(&dev->submit_queue, "sq", 8, 1, 0, NULL);
+ 
+     dev->bo_size = sizeof(struct kgsl_bo);
++    /* Creating or importing a native fence (e.g. KWin handing an EGLNativeFence
++     * to SurfaceFlinger or receiving an explicit-sync client buffer) must not
++     * disable dma-buf implicit sync for other shared BOs on this pipe: KGSL
++     * Wayland clients still rely on implicit fences.
++     */
++    fd_device_disable_explicit_sync_heuristic(dev);
+ 
+     return dev;
+ }
