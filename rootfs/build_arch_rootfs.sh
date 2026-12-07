@@ -207,10 +207,12 @@ EOF
 
 cat > "$ROOTFS/etc/pacman.d/mirrorlist" <<'EOF'
 # Arch Linux ARM mirrors
-Server = http://mirror.archlinuxarm.org/$arch/$repo
+Server = https://mirrors.dotsrc.org/archlinuxarm/$arch/$repo
+Server = http://dk.mirror.archlinuxarm.org/$arch/$repo
 Server = http://fl.us.mirror.archlinuxarm.org/$arch/$repo
 Server = http://ca.us.mirror.archlinuxarm.org/$arch/$repo
-Server = http://eu.mirror.archlinuxarm.org/$arch/$repo
+Server = http://tw.mirror.archlinuxarm.org/$arch/$repo
+Server = http://mirror.archlinuxarm.org/$arch/$repo
 EOF
 
 cat > "$ROOTFS/etc/pacman.d/hooks/99-portal.hook" <<'EOF'
