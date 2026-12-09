@@ -1,0 +1,60 @@
+# Maintainer: Portal / ArchPortal
+# KDE Purpose without KAccounts. Arch builds it against kaccounts-integration,
+# whose signon-ui pulls in qt6-webengine (~290 MB, a whole Chromium) for the
+# online-account login dialogs. Spectacle depends on purpose, so every
+# workspace carried it. Without KAccounts, upstream still builds the Nextcloud
+# and YouTube plugins; they just don't offer stored accounts.
+# pkgrel is a floor: CI publishes the next pkgrel above the live [portal] one.
+
+pkgname=purpose
+pkgver=6.32.0
+pkgrel=1.1
+pkgdesc='Framework for providing abstractions to get the developers purposes fulfilled (Portal build without KAccounts)'
+arch=('aarch64')
+url='https://develop.kde.org/products/frameworks/'
+license=('LGPL-2.0-only' 'LGPL-3.0-only')
+depends=(
+  glibc
+  hicolor-icon-theme
+  kcmutils
+  kconfig
+  kcoreaddons
+  ki18n
+  kio
+  kirigami
+  kitemmodels
+  knotifications
+  kservice
+  libstdc++
+  qt6-base
+  qt6-declarative
+)
+makedepends=(
+  extra-cmake-modules
+  intltool
+  prison
+  qt6-tools
+)
+optdepends=(
+  'bluedevil: sharing via Bluetooth'
+  'kdeclarative: Nextcloud and YouTube plugins'
+  'kdeconnect: sharing to smartphone via KDE Connect'
+  'prison: QR code plugin'
+)
+conflicts=('purpose5<5.114.0-2')
+groups=(kf6)
+source=("https://download.kde.org/stable/frameworks/${pkgver%.*}/$pkgname-$pkgver.tar.xz")
+sha256sums=('607b7cb63730a97d447454b17713b73ba7d237aa033b5580e247cc753dbf35e1')
+
+build() {
+  cmake -B build -S "$pkgname-$pkgver" \
+    -DCMAKE_INSTALL_PREFIX=/usr \
+    -DCMAKE_INSTALL_LIBEXECDIR=lib \
+    -DCMAKE_DISABLE_FIND_PACKAGE_KAccounts6=ON \
+    -DBUILD_TESTING=OFF
+  cmake --build build
+}
+
+package() {
+  DESTDIR="$pkgdir" cmake --install build
+}
