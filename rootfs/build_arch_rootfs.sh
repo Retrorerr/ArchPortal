@@ -60,7 +60,8 @@ Include = /etc/pacman.d/mirrorlist
 EOF
 
 PACKAGES=(
-  # Minimal Arch Linux ARM base (no kernel/bootloader; AUR toolchain is opt-in)
+  # Minimal Arch Linux ARM base (no kernel/bootloader). git comes with the
+  # AUR toolchain, which Portal installs when the AUR is turned on.
   filesystem
   glibc
   bash
@@ -86,7 +87,6 @@ PACKAGES=(
   which
   file
   nano
-  git
   curl
   wget
   openssh
@@ -139,7 +139,6 @@ PACKAGES=(
   spectacle
   kdialog
   qt6-tools
-  kinfocenter
   kio-extras
   kscreen
   polkit-kde-agent
@@ -179,7 +178,7 @@ pacman --config "$BUILD_PACMAN_CONF" --root "$ROOTFS" --cachedir /var/cache/pacm
 
 # Sanity-verify our [portal] packages actually won over [extra]
 echo "==> Verifying Portal custom packages in rootfs"
-for pkg in kwin mesa vulkan-freedreno xorg-xwayland fakeroot; do
+for pkg in kwin mesa vulkan-freedreno xorg-xwayland fakeroot purpose; do
   ver="$(pacman --root "$ROOTFS" -Q "$pkg")"
   desc="$(pacman --root "$ROOTFS" -Qi "$pkg" | awk -F': ' '/^Description/{print $2}')"
   echo "  $ver ($desc)"
@@ -188,6 +187,11 @@ for pkg in kwin mesa vulkan-freedreno xorg-xwayland fakeroot; do
     exit 1
   fi
 done
+if pacman --root "$ROOTFS" -Q qt6-webengine >/dev/null 2>&1; then
+  echo "ERROR: qt6-webengine must not be installed; something new depends on it:" >&2
+  pacman --root "$ROOTFS" -Qi qt6-webengine | grep '^Required By' >&2
+  exit 1
+fi
 if pacman --root "$ROOTFS" -Q packagekit-qt6 >/dev/null 2>&1; then
   echo "ERROR: packagekit-qt6 must not be installed (Discover should be Flatpak-only)" >&2
   exit 1
