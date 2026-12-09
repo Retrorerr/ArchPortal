@@ -63,7 +63,11 @@ MIN_PACKAGES = {"core": 100, "extra": 1000}
 # series, e.g. Plasma 6.8 -> 6.9, is built and gated but held until a person
 # publishes it). Anything else: open an issue, since the source cannot be
 # moved mechanically (mesa follows a lfdevs fork tag, fakeroot a git tag).
-REBASE_POLICY = {"kwin": "auto", "xorg-xwayland": "auto", "quickshell": "auto"}
+# "follow": like "auto", and a new release series publishes too. For bases
+# with no Portal patches whose upstream starts a series every month (KDE
+# Frameworks), where holding each one for a person would only leave [portal]
+# behind ALARM.
+REBASE_POLICY = {"kwin": "auto", "xorg-xwayland": "auto", "quickshell": "auto", "purpose": "follow"}
 MANUAL_REBASE_HINT = {
     "mesa": "mesa is built from a lfdevs/mesa-for-android-container tag; move the source to a fork tag based on the new release",
     "fakeroot": "fakeroot is built from an eworm-de/fakeroot tag; move the source tag by hand",
@@ -1032,11 +1036,12 @@ def plan_bases(
                 if vercmp(upstream_version(upstream.version), upstream_version(ours)) > 0:
                     plan.manual.append(f"ALARM moved {base} to epoch {parse_evr(upstream.version)[0]} ({upstream.version})")
             elif vercmp(upstream_version(upstream.version), upstream_version(ours)) > 0:
-                if REBASE_POLICY.get(base) == "auto":
+                if REBASE_POLICY.get(base) in ("auto", "follow"):
                     plan.action = "rebase"
                     plan.target_pkgver = parse_evr(upstream.version)[1]
                     plan.rebuild.append(f"ALARM moved {base} to {upstream.version}; [portal] has {ours}")
-                    if release_series(upstream.version) != release_series(ours) and base not in publish_series:
+                    if (REBASE_POLICY[base] == "auto" and base not in publish_series
+                            and release_series(upstream.version) != release_series(ours)):
                         plan.hold = True
                 else:
                     hint = MANUAL_REBASE_HINT.get(base, "rebase the PKGBUILD by hand")

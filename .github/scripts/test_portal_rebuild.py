@@ -470,6 +470,16 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(self.f.matrix[0]["publish"], "false")
         self.assertFalse(self.f.check("--publish-series-upgrade", "kwin")["kwin"]["hold"])
 
+    def test_follow_policy_publishes_a_new_series(self):
+        self.f.set("extra", "kwin", VERSION="6.9.0-1")
+        saved = pr.REBASE_POLICY["kwin"]
+        pr.REBASE_POLICY["kwin"] = "follow"
+        try:
+            kwin = self.f.check()["kwin"]
+        finally:
+            pr.REBASE_POLICY["kwin"] = saved
+        self.assertEqual((kwin["action"], kwin["target_version"], kwin["hold"]), ("rebase", "6.9.0-1", False))
+
     def test_newer_alarm_mesa_asks_for_a_manual_rebase(self):
         self.f.set("extra", "mesa", VERSION="1:27.0.1-1")
         mesa = self.f.check()["mesa"]
