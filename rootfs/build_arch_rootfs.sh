@@ -13,6 +13,19 @@ VERSION="${3:?version required}"
 
 PORTAL_REPO_URL="https://github.com/Retrorerr/ArchPortal/releases/download/repo-aarch64"
 
+# Files pacman never extracts, at build time and for later installs and
+# upgrades (the same lines go into the image's pacman.conf). The last
+# matching pattern wins, so each `!` exception follows its wildcard.
+# - noto-fonts-cjk ships 18 weights (313 MB); keep Regular and Bold, as
+#   Debian's fonts-noto-cjk does.
+# - ibus ships emoji dictionaries for ~150 languages (~150 MB); keep English
+#   and the Unicode names the emoji picker searches.
+# - /usr/share/doc is changelogs and READMEs (~200 MB); licenses live in
+#   /usr/share/licenses and stay.
+NO_EXTRACT='NoExtract = usr/share/fonts/noto-cjk/* !usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc !usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc !usr/share/fonts/noto-cjk/NotoSerifCJK-Regular.ttc !usr/share/fonts/noto-cjk/NotoSerifCJK-Bold.ttc
+NoExtract = usr/share/ibus/dicts/emoji-* !usr/share/ibus/dicts/emoji-en.dict
+NoExtract = usr/share/doc/*'
+
 echo "==> Preparing rootfs at $ROOTFS (version: $VERSION)"
 rm -rf "$ROOTFS"
 mkdir -p "$ROOTFS"/{var/lib/pacman,var/cache/pacman/pkg,etc/pacman.d/hooks,usr/share/portal,tmp,dev,proc,sys,run}
@@ -33,6 +46,7 @@ ParallelDownloads = 8
 DisableSandbox
 SigLevel    = Required DatabaseOptional
 LocalFileSigLevel = Optional
+${NO_EXTRACT}
 
 [portal]
 SigLevel = Optional TrustAll
@@ -186,11 +200,12 @@ HoldPkg      = pacman glibc
 Architecture = aarch64
 Color
 ParallelDownloads = 5
-# CheckSpace and Landlock sandbox do not work reliably under rootless Android PRoot/tawcroot.
+# CheckSpace and Landlock sandbox do not work reliably under rootless Android tawcroot.
 #CheckSpace
 DisableSandbox
 SigLevel    = Required DatabaseOptional
 LocalFileSigLevel = Optional
+${NO_EXTRACT}
 
 # Portal custom builds (KWin Anland, Mesa KGSL/Turnip/VA, XWayland KGSL)
 # MUST stay above [core] and [extra] so pacman -Syu keeps Portal graphics intact.
