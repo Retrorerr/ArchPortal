@@ -1,0 +1,371 @@
+Release wl_shm buffers once their contents are in a texture
+
+KWin kept a client's shm buffer referenced until the client committed the
+next one, so wl_buffer.release for frame N only arrived after frame N+1 was
+attached. GTK 3 keeps a single staging buffer: when the committed one is
+still busy at the next paint, it allocates a new window-sized memfd buffer,
+copies the previous frame into it and unmaps the old one once it is
+released. Every GTK 3 frame paid for a fresh buffer, its page faults and a
+full copy (about 10 ms of a 21 ms frame for a 2700x2100 window on an
+Adreno 830 tablet).
+
+Like Mutter and Weston, send the release as soon as the OpenGL renderer has
+copied the contents into its own texture, provided that nothing else holds
+the buffer: no unapplied commit, explicit-sync release point, udmabuf
+texture, previous pixmap, scanout or screencast reference. The release that
+would follow when the last reference goes away is then skipped until the
+client commits the buffer again. Single-pixel buffers are never released
+early.
+
+diff --git a/src/core/graphicsbuffer.cpp b/src/core/graphicsbuffer.cpp
+index c2d4a6e..4854f20 100644
+--- a/src/core/graphicsbuffer.cpp
++++ b/src/core/graphicsbuffer.cpp
+@@ -34,6 +34,11 @@ bool GraphicsBuffer::isDropped() const
+     return m_dropped;
+ }
+ 
++int GraphicsBuffer::referenceCount() const
++{
++    return m_refCount;
++}
++
+ void GraphicsBuffer::ref()
+ {
+     Q_ASSERT(QCoreApplication::instance()->thread() == thread());
+@@ -106,6 +111,15 @@ void GraphicsBuffer::addReleasePoint(const std::shared_ptr<SyncReleasePoint> &re
+     m_releasePoints.push_back(releasePoint);
+ }
+ 
++void GraphicsBuffer::markAttached()
++{
++}
++
++bool GraphicsBuffer::releaseContents()
++{
++    return false;
++}
++
+ bool GraphicsBuffer::alphaChannelFromDrmFormat(uint32_t format)
+ {
+     const auto info = FormatInfo::get(format);
+diff --git a/src/core/graphicsbuffer.h b/src/core/graphicsbuffer.h
+index e40efbc..3010311 100644
+--- a/src/core/graphicsbuffer.h
++++ b/src/core/graphicsbuffer.h
+@@ -76,6 +76,7 @@ public:
+ 
+     bool isReferenced() const;
+     bool isDropped() const;
++    int referenceCount() const;
+ 
+     void ref();
+     void unref();
+@@ -125,6 +126,21 @@ public:
+      */
+     void addReleasePoint(const std::shared_ptr<SyncReleasePoint> &releasePoint);
+ 
++    /**
++     * Called when a client commits the buffer to a surface, so that commit
++     * ends with a release again.
++     */
++    virtual void markAttached();
++    /**
++     * Tells the owner of the buffer memory that the compositor no longer reads
++     * it, because every remaining reference holds its own copy of the contents
++     * or only needs the buffer's size and format. A client shm buffer sends
++     * wl_buffer.release then, so the client can draw its next frame into the
++     * same memory instead of allocating a new buffer for every frame. Returns
++     * @c true if the buffer was released.
++     */
++    virtual bool releaseContents();
++
+     static bool alphaChannelFromDrmFormat(uint32_t format);
+ 
+ Q_SIGNALS:
+diff --git a/src/scene/opengl/texture.cpp b/src/scene/opengl/texture.cpp
+index 48ea4cc..a3b1f96 100644
+--- a/src/scene/opengl/texture.cpp
++++ b/src/scene/opengl/texture.cpp
+@@ -148,6 +148,13 @@ void BufferTextureOpenGL::upload(const QImage &image, const Rect &rect)
+     Q_UNREACHABLE();
+ }
+ 
++bool BufferTextureOpenGL::keepsCopy() const
++{
++    // Shm contents are uploaded into a texture of our own. Dma-bufs, udmabufs
++    // and single-pixel buffers are sampled from or re-read from the buffer.
++    return m_bufferType == BufferType::Shm;
++}
++
+ void BufferTextureOpenGL::reset()
+ {
+     m_texture.reset();
+diff --git a/src/scene/opengl/texture.h b/src/scene/opengl/texture.h
+index 58e91b7..0db9010 100644
+--- a/src/scene/opengl/texture.h
++++ b/src/scene/opengl/texture.h
+@@ -70,6 +70,7 @@ public:
+                 const std::shared_ptr<ColorDescription> &color) override;
+ 
+     void upload(const QImage &image, const Rect &region) override;
++    bool keepsCopy() const override;
+ 
+ private:
+     void reset();
+diff --git a/src/scene/surfaceitem.cpp b/src/scene/surfaceitem.cpp
+index 3d3259c..03743f8 100644
+--- a/src/scene/surfaceitem.cpp
++++ b/src/scene/surfaceitem.cpp
+@@ -193,6 +193,7 @@ void SurfaceItem::preprocess(ItemRenderer *renderer)
+         texture = renderer->createTexture(buffer(), m_bufferSync, m_bufferReleasePoint, colorDescription());
+         if (texture) {
+             resetDamage(renderer->renderDevice());
++            maybeReleaseCopiedBuffer();
+         }
+         return;
+     }
+@@ -201,9 +202,26 @@ void SurfaceItem::preprocess(ItemRenderer *renderer)
+     if (!region.isEmpty()) {
+         texture->attach(buffer(), m_bufferSync, region, m_bufferReleasePoint, colorDescription());
+         resetDamage(renderer->renderDevice());
++        maybeReleaseCopiedBuffer();
+     }
+ }
+ 
++void SurfaceItem::maybeReleaseCopiedBuffer()
++{
++    // Every render device that shows this item must hold its own copy of the
++    // current contents before the client may draw into the buffer again.
++    for (const auto &[device, texture] : m_textures) {
++        if (!texture || !texture->keepsCopy() || !damage(device).isEmpty()) {
++            return;
++        }
++    }
++    contentsCopied();
++}
++
++void SurfaceItem::contentsCopied()
++{
++}
++
+ WindowQuadList SurfaceItem::buildQuads(ItemRenderer *renderer) const
+ {
+     const RegionF region = shape();
+diff --git a/src/scene/surfaceitem.h b/src/scene/surfaceitem.h
+index 3fe198b..c4a61ce 100644
+--- a/src/scene/surfaceitem.h
++++ b/src/scene/surfaceitem.h
+@@ -61,6 +61,11 @@ public:
+     virtual void setScanoutHint(DrmDevice *device, const FormatModifierMap &drmFormats);
+ 
+     virtual void freeze();
++    /**
++     * Called after every texture of this item copied the current buffer
++     * contents; see Texture::keepsCopy().
++     */
++    virtual void contentsCopied();
+ 
+     /**
+      * like frameTimeEstimation, but takes child items into account
+@@ -75,6 +80,7 @@ protected:
+     explicit SurfaceItem(Item *parent = nullptr);
+ 
+     void resetDamage(RenderDevice *Device);
++    void maybeReleaseCopiedBuffer();
+     Region damage(RenderDevice *device) const;
+ 
+     void preprocess(ItemRenderer *renderer) override;
+diff --git a/src/scene/surfaceitem_wayland.cpp b/src/scene/surfaceitem_wayland.cpp
+index 32f58d1..8fb6861 100644
+--- a/src/scene/surfaceitem_wayland.cpp
++++ b/src/scene/surfaceitem_wayland.cpp
+@@ -185,6 +185,17 @@ void SurfaceItemWayland::setScanoutHint(DrmDevice *device, const FormatModifierM
+     }
+ }
+ 
++void SurfaceItemWayland::contentsCopied()
++{
++    // The textures have the pixels now; this item's reference only keeps the
++    // buffer's size and format. Let the client draw its next frame into the
++    // same memory (GTK 3 otherwise allocates and fills a new window-sized
++    // buffer for every frame while the compositor holds the last one).
++    if (m_surface) {
++        m_surface->releaseCopiedBuffer(buffer(), 1);
++    }
++}
++
+ void SurfaceItemWayland::freeze()
+ {
+     if (!m_surface) {
+diff --git a/src/scene/surfaceitem_wayland.h b/src/scene/surfaceitem_wayland.h
+index f0d8110..426b53c 100644
+--- a/src/scene/surfaceitem_wayland.h
++++ b/src/scene/surfaceitem_wayland.h
+@@ -34,6 +34,7 @@ public:
+     ContentType contentType() const override;
+     void setScanoutHint(DrmDevice *device, const FormatModifierMap &drmFormats) override;
+     void freeze() override;
++    void contentsCopied() override;
+ 
+     SurfaceInterface *surface() const;
+ 
+diff --git a/src/scene/texture.cpp b/src/scene/texture.cpp
+index fc36622..0ff8fdb 100644
+--- a/src/scene/texture.cpp
++++ b/src/scene/texture.cpp
+@@ -18,6 +18,11 @@ Texture::~Texture()
+ {
+ }
+ 
++bool Texture::keepsCopy() const
++{
++    return false;
++}
++
+ QSize Texture::size() const
+ {
+     return m_size;
+diff --git a/src/scene/texture.h b/src/scene/texture.h
+index 1b58a3a..367176c 100644
+--- a/src/scene/texture.h
++++ b/src/scene/texture.h
+@@ -34,6 +34,12 @@ public:
+                         const std::shared_ptr<SyncReleasePoint> &releasePoint, const std::shared_ptr<ColorDescription> &color) = 0;
+     virtual void upload(const QImage &image, const Rect &region) = 0;
+ 
++    /**
++     * Returns @c true if the texture holds its own copy of the contents of the
++     * buffer it was last attached to, so the buffer memory is not read again.
++     */
++    virtual bool keepsCopy() const;
++
+ protected:
+     Texture();
+ 
+diff --git a/src/wayland/shmclientbuffer.cpp b/src/wayland/shmclientbuffer.cpp
+index 2458d0f..fcc7706 100644
+--- a/src/wayland/shmclientbuffer.cpp
++++ b/src/wayland/shmclientbuffer.cpp
+@@ -251,7 +251,27 @@ void ShmClientBuffer::onReleased()
+         ioctl(m_udmabufAttributes->fd[0].get(), DMA_BUF_IOCTL_SYNC, &sync);
+     }
+ #endif
++    if (std::exchange(m_contentsReleased, false)) {
++        return;
++    }
++    wl_buffer_send_release(m_resource);
++}
++
++void ShmClientBuffer::markAttached()
++{
++    m_contentsReleased = false;
++}
++
++bool ShmClientBuffer::releaseContents()
++{
++    // A udmabuf aliases the client's memory: a texture made from it samples
++    // the pixels in place, so they are needed until the last reference goes.
++    if (!m_resource || m_contentsReleased || m_udmabufAttributes) {
++        return false;
++    }
++    m_contentsReleased = true;
+     wl_buffer_send_release(m_resource);
++    return true;
+ }
+ 
+ QSize ShmClientBuffer::size() const
+diff --git a/src/wayland/shmclientbuffer_p.h b/src/wayland/shmclientbuffer_p.h
+index f6f813b..106c6fe 100644
+--- a/src/wayland/shmclientbuffer_p.h
++++ b/src/wayland/shmclientbuffer_p.h
+@@ -77,6 +77,9 @@ public:
+     uint64_t modifier() const override;
+     uint32_t pitch() const override;
+ 
++    void markAttached() override;
++    bool releaseContents() override;
++
+     static ShmClientBuffer *get(wl_resource *resource);
+ 
+ private:
+@@ -91,6 +94,11 @@ private:
+     ShmAttributes m_shmAttributes;
+     std::optional<DmaBufAttributes> m_udmabufAttributes;
+     std::optional<ShmAccess> m_shmAccess;
++    // wl_buffer.release was sent early by releaseContents() for the last
++    // attach, so the release when the last reference goes away is skipped:
++    // the client may already be drawing into the buffer again, and a second
++    // release would tell it that a commit it has not made yet is done.
++    bool m_contentsReleased = false;
+ };
+ 
+ } // namespace KWin
+diff --git a/src/wayland/surface.cpp b/src/wayland/surface.cpp
+index 56524ba..b8a594f 100644
+--- a/src/wayland/surface.cpp
++++ b/src/wayland/surface.cpp
+@@ -288,6 +288,13 @@ void SurfaceInterfacePrivate::surface_commit(Resource *resource)
+         return;
+     }
+ 
++    // Every committed attach ends with one release, even if an earlier commit
++    // of the same buffer was released early. An attach replaced before the
++    // commit does not count.
++    if ((pending->committed & SurfaceState::Field::Buffer) && pending->buffer) {
++        pending->buffer->markAttached();
++    }
++
+     if ((pending->committed & SurfaceState::Field::Buffer) && !pending->buffer) {
+         pending->damage = RegionF();
+         pending->bufferDamage = Region();
+@@ -882,6 +889,30 @@ GraphicsBuffer *SurfaceInterface::buffer() const
+     return d->bufferRef.get();
+ }
+ 
++void SurfaceInterface::releaseCopiedBuffer(GraphicsBuffer *buffer, int copyReferences)
++{
++    if (!buffer || d->bufferRef.get() != buffer || d->current->releasePoint) {
++        return;
++    }
++    // Single-pixel buffers are read again at composite time (black
++    // background detection), and there is nothing to gain from them.
++    if (buffer->size() == QSize(1, 1)) {
++        return;
++    }
++    // Attached again but not committed yet: the release comes once that
++    // commit has been uploaded.
++    if ((d->pending->committed & SurfaceState::Field::Buffer) && d->pending->buffer == buffer) {
++        return;
++    }
++    // The current state holds one reference. Any other one (a transaction
++    // waiting to apply, a texture that samples the memory in place, a direct
++    // scanout, a screencast) may still read the pixels.
++    if (buffer->referenceCount() != 1 + copyReferences) {
++        return;
++    }
++    buffer->releaseContents();
++}
++
+ QPointF SurfaceInterface::offset() const
+ {
+     return QPointF(d->current->offset) / d->serverScale;
+diff --git a/src/wayland/surface.h b/src/wayland/surface.h
+index 06518a4..c68b070 100644
+--- a/src/wayland/surface.h
++++ b/src/wayland/surface.h
+@@ -154,6 +154,14 @@ public:
+      * @returns the current GraphicsBuffer, might be @c nullptr.
+      */
+     GraphicsBuffer *buffer() const;
++    /**
++     * Lets the client reuse the memory of @p buffer, the current buffer of this
++     * surface, after a renderer copied its contents. @p copyReferences is the
++     * number of references held by the holders of such copies. The buffer is
++     * kept if anything else still references it, such as a commit that has
++     * not been applied yet, an explicit-sync release point or a second view.
++     */
++    void releaseCopiedBuffer(GraphicsBuffer *buffer, int copyReferences);
+     QPointF offset() const;
+     /**
+      * Returns the current size of the surface, in surface coordinates.
