@@ -11,6 +11,11 @@ on:
         description: 'Optional previous run ID to download pkg-* artifacts from instead of rebuilding'
         required: false
         default: ''
+      publish:
+        description: 'Publish the built packages to the [portal] repo (off = build and keep the pkg-* artifacts only)'
+        type: boolean
+        required: false
+        default: true
 
 permissions:
   contents: write
@@ -134,7 +139,7 @@ jobs:
   publish-repo:
     name: Publish [portal] pacman repo
     needs: [select, build]
-    if: ${{ !failure() && !cancelled() && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    if: ${{ inputs.publish && !failure() && !cancelled() && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
     runs-on: ubuntu-24.04-arm
     # Shared with the scheduled rebuild, so only one workflow rewrites
     # repo-aarch64 at a time.
