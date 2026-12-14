@@ -7,8 +7,8 @@
 # pkgrel is a floor: CI publishes the next pkgrel above the live [portal] one.
 
 pkgname=purpose
-pkgver=6.32.0
-pkgrel=1.1
+pkgver=6.33.0
+pkgrel=1
 pkgdesc='Framework for providing abstractions to get the developers purposes fulfilled (Portal build without KAccounts)'
 arch=('aarch64')
 url='https://develop.kde.org/products/frameworks/'
@@ -44,7 +44,7 @@ optdepends=(
 conflicts=('purpose5<5.114.0-2')
 groups=(kf6)
 source=("https://download.kde.org/stable/frameworks/${pkgver%.*}/$pkgname-$pkgver.tar.xz")
-sha256sums=('607b7cb63730a97d447454b17713b73ba7d237aa033b5580e247cc753dbf35e1')
+sha256sums=('f43b68c81cc788fc660d0722f0027ab6ae5b1f67068477730dcfc3ebb108aa51')
 
 build() {
   cmake -B build -S "$pkgname-$pkgver" \
