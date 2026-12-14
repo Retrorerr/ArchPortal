@@ -1,0 +1,36 @@
+Start touch-driven X11 moves at the touch point
+
+KWin started an X11 client's _NET_WM_MOVERESIZE at the x_root/y_root the
+client sent. For a touch, Chromium (and so every Electron app) sends the
+window's origin in pixels plus the touch's offset inside the window in its
+own scaled units, so at any scale other than 1 the move was anchored far
+from the finger: on a 2.75x tablet a 220 px drag of a title bar made the
+window jump about 950 px when the move started.
+
+When a touch, and no pointer button, drives the request, start the move or
+resize at the touch point KWin itself tracks, as it does for
+xdg_toplevel.move. Pointer-driven requests keep the client's position.
+---
+diff --git a/src/events.cpp b/src/events.cpp
+index 72e44a3..af336b9 100644
+--- a/src/events.cpp
++++ b/src/events.cpp
+@@ -628,6 +628,18 @@ void X11Window::NETMoveResize(qreal x_root, qreal y_root, NET::Direction directi
+                 return;
+             }
+         }
++        // A touch that no pointer button accompanies drives this move or
++        // resize, so start it where the finger is. Chromium, and with it
++        // every Electron app, sends a touch's x_root/y_root as the window's
++        // origin in pixels plus the touch's offset in its own scaled units,
++        // which grabbed the window far from the finger. KWin knows where the
++        // touch is, as it does for xdg_toplevel.move.
++        const bool pointerDriven = button ? bool(input()->qtButtonStates() & x11ToQtMouseButton(button)) : bool(input()->qtButtonStates());
++        if (!pointerDriven && input()->touch()->touchPointCount()) {
++            const QPointF touch = input()->touch()->position();
++            x_root = touch.x();
++            y_root = touch.y();
++        }
+ 
+         if (direction == NET::Move) {
+             // move cursor to the provided position to prevent the window jumping there on first movement

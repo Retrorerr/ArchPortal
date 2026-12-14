@@ -1,7 +1,7 @@
 # Maintainer: Portal / ArchPortal
 # Arch Linux ARM KWin 6.8.3 with Portal's Anland backend, null-udev guard,
 # native damage hints, idle-inhibit lease, X11 popup dismiss, QPA fallback and
-# early release of copied wl_shm buffers.
+# early release of copied wl_shm buffers and touch-anchored X11 moves.
 # pkgrel is a floor: CI publishes the next pkgrel above the live [portal] one.
 
 pkgname=kwin
@@ -98,10 +98,12 @@ source=(
   "https://invent.kde.org/plasma/kwin/-/commit/47f038220448a57e3b071b9d1d70c835e7387128.patch"
   'kwin.patch'
   'shm-release-after-upload.patch'
+  'x11-touch-move-at-touch-point.patch'
 )
 sha256sums=('f5aab060c861f0961b747585da631d7bd781052d5096335af2afbec535daad2b'
             '657c90be8f2051f742a583e4ce38388d502ecaf0e402f2b01743ceb358836f68'
             'cd2d27071eabe7f055d3cd0ce55d51dd7016e98b24582b74659195b2fb1f4871'
+            'SKIP'
             'SKIP'
             'SKIP')
 
@@ -124,6 +126,7 @@ prepare() {
   cp -a "$startdir/anland-backend" "$tree/src/backends/anland"
   patch --batch --forward --fuzz=0 --no-backup-if-mismatch -Np1 -i "$srcdir/kwin.patch"
   patch --batch --forward --fuzz=0 --no-backup-if-mismatch -Np1 -i "$srcdir/shm-release-after-upload.patch"
+  patch --batch --forward --fuzz=0 --no-backup-if-mismatch -Np1 -i "$srcdir/x11-touch-move-at-touch-point.patch"
 }
 
 build() {
