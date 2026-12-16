@@ -1,0 +1,102 @@
+name: Build Omarchy Rootfs
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: 'Omarchy channel to install from'
+        required: false
+        default: 'stable'
+        type: choice
+        options: [stable, rc, edge]
+      version_suffix:
+        description: 'Optional version suffix (default: YYYY.MM.DD.run_number)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-rootfs:
+    name: Build upstream Omarchy ARM64 rootfs
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine release version
+        id: ver
+        run: |
+          set -euo pipefail
+          suffix="${{ github.event.inputs.version_suffix }}"
+          if [[ -z "$suffix" ]]; then
+            suffix="$(date -u +%Y.%m.%d).${{ github.run_number }}"
+          fi
+          channel="${{ github.event.inputs.channel || 'stable' }}"
+          if [[ "$channel" == stable ]]; then
+            version="omarchy-arm64-${suffix}"
+          else
+            version="omarchy-${channel}-arm64-${suffix}"
+          fi
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=runtime-${version}" >> "$GITHUB_OUTPUT"
+          echo "archive=portal-${version}.tar.zst" >> "$GITHUB_OUTPUT"
+
+      - name: Build and pack the Omarchy rootfs
+        run: |
+          set -euo pipefail
+          mkdir -p "$PWD/out"
+          docker run --rm --privileged \
+            -v "$PWD:/work" \
+            -e "VERSION=${{ steps.ver.outputs.version }}" \
+            -e "CHANNEL=${{ steps.ver.outputs.channel }}" \
+            -e "TAG=${{ steps.ver.outputs.tag }}" \
+            -e "ARCHIVE=${{ steps.ver.outputs.archive }}" \
+            -e "COMMIT=${{ github.sha }}" \
+            -e "REPO_SLUG=${{ github.repository }}" \
+            lfdevs/archlinuxarm:base-devel \
+            bash -euo pipefail -c '
+              sed -i "s/^CheckSpace/#CheckSpace/" /etc/pacman.conf
+              grep -q "^DisableSandbox" /etc/pacman.conf || sed -i "/^\[options\]/a DisableSandbox" /etc/pacman.conf
+              pacman-key --init || true
+              pacman-key --populate archlinuxarm || true
+              pacman -Syu --noconfirm --needed python zstd
+
+              bash /work/rootfs/build_omarchy_rootfs.sh /tmp/omarchy-rootfs "$VERSION" "$CHANNEL"
+
+              python3 /work/rootfs/pack_rootfs.py \
+                --rootfs /tmp/omarchy-rootfs \
+                --output "/work/out/$ARCHIVE" \
+                --version "$VERSION" \
+                --url "https://github.com/${REPO_SLUG}/releases/download/${TAG}/${ARCHIVE}" \
+                --source-commit "$COMMIT" \
+                --manifest /work/out/omarchy-runtime.json
+
+              rm -rf /tmp/omarchy-rootfs
+            '
+          ls -lh out/
+          cat out/omarchy-runtime.json
+
+      - name: Publish rootfs release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag="${{ steps.ver.outputs.tag }}"
+          version="${{ steps.ver.outputs.version }}"
+          gh release create "$tag" \
+            --title "Omarchy Runtime ${version}" \
+            --notes-file out/omarchy-runtime.json \
+            --latest=false \
+            out/portal-*.tar.zst \
+            out/omarchy-runtime.json
+
+      - name: Upload manifest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: omarchy-runtime-manifest
+          path: out/omarchy-runtime.json
+          retention-days: 30
