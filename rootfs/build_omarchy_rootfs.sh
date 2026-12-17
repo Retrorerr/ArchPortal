@@ -164,7 +164,10 @@ show_install_log() {
 # config/snapper.sh: snapper needs a btrfs root and Portal's root is a
 # directory on Android storage; omarchy-snapshot already treats a missing
 # snapper as "no snapshots" (see docs/omarchy.md in Portal).
-SKIPPED_STEPS=(config/snapper.sh)
+# user/hardware/vm-no-animations.sh: CI runners are VMs, which would bake
+# disabled Hyprland animations and transparency into the image for real
+# Snapdragon GPU devices.
+SKIPPED_STEPS=(config/snapper.sh user/hardware/vm-no-animations.sh)
 unmask_steps() {
   local step
   for step in "${SKIPPED_STEPS[@]}"; do
@@ -179,11 +182,11 @@ done
 trap 'show_install_log; unmask_steps; rm -rf "$WORK"' ERR
 arch-chroot "$ROOTFS" env OMARCHY_PATH=/usr/share/omarchy \
   omarchy-apply-system --install-user "$USER_NAME" --first-install
-unmask_steps
 arch-chroot "$ROOTFS" runuser -u "$USER_NAME" -- env HOME="/home/$USER_NAME" \
   USER="$USER_NAME" OMARCHY_PATH=/usr/share/omarchy \
   PATH="/usr/share/omarchy/bin:/usr/local/sbin:/usr/local/bin:/usr/bin" \
   bash -c 'cd && omarchy-provision-user --first-install'
+unmask_steps
 trap - ERR
 rm -rf "$ROOTFS/etc/pacman.d/gnupg"
 

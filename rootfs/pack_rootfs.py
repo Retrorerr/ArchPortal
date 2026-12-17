@@ -20,6 +20,7 @@ from pathlib import Path
 
 ZSTD_LEVEL = 19
 ZSTD_WINDOW_LOG = 27
+XZ_LEVEL = 7
 SKIP_PREFIXES = ("dev/", "proc/", "sys/", "run/", "tmp/")
 SKIP_EXACT = {"etc/resolv.conf", "etc/timezone", "etc/localtime", "etc/machine-id"}
 
@@ -71,10 +72,14 @@ def walk_entries(root: Path):
     return entries
 
 
-def pack(rootfs: Path, output: Path) -> None:
+def pack(rootfs: Path, output: Path, compression: str = "zstd") -> None:
     output.parent.mkdir(parents=True, exist_ok=True)
-    proc = subprocess.Popen(
-        [
+    if compression == "xz":
+        cmd = ["xz", f"-{XZ_LEVEL}", "-T0", "--check=crc64", "-c"]
+        out_fh = open(output, "wb")
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=out_fh)
+    elif compression == "zstd":
+        cmd = [
             "zstd",
             f"-{ZSTD_LEVEL}",
             f"--long={ZSTD_WINDOW_LOG}",
@@ -83,9 +88,11 @@ def pack(rootfs: Path, output: Path) -> None:
             "-f",
             "-o",
             str(output),
-        ],
-        stdin=subprocess.PIPE,
-    )
+        ]
+        out_fh = None
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    else:
+        raise ValueError(f"unsupported compression: {compression}")
     assert proc.stdin is not None
 
     entries = walk_entries(rootfs)
@@ -134,8 +141,10 @@ def pack(rootfs: Path, output: Path) -> None:
         proc.stdin.close()
 
     rc = proc.wait()
+    if out_fh is not None:
+        out_fh.close()
     if rc != 0:
-        raise RuntimeError(f"zstd exited with status {rc}")
+        raise RuntimeError(f"{compression} exited with status {rc}")
 
     print(
         f"Packed {output.name}: {file_count} files, {dir_count} dirs, "
@@ -151,9 +160,10 @@ def main() -> None:
     parser.add_argument("--url", required=True)
     parser.add_argument("--source-commit", required=True)
     parser.add_argument("--manifest", type=Path, required=True)
+    parser.add_argument("--compression", choices=("zstd", "xz"), default="zstd")
     args = parser.parse_args()
 
-    pack(args.rootfs, args.output)
+    pack(args.rootfs, args.output, compression=args.compression)
 
     h = hashlib.sha256()
     with open(args.output, "rb") as fh:
