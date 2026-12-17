@@ -152,6 +152,38 @@ def pack(rootfs: Path, output: Path, compression: str = "zstd") -> None:
     )
 
 
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def split_file(path: Path, max_part_bytes: int) -> list[Path]:
+    parts: list[Path] = []
+    index = 0
+    with open(path, "rb") as src:
+        while True:
+            remaining = max_part_bytes
+            part_path = path.with_name(f"{path.name}.part{index:02d}")
+            wrote = 0
+            with open(part_path, "wb") as dst:
+                while remaining > 0:
+                    chunk = src.read(min(1024 * 1024, remaining))
+                    if not chunk:
+                        break
+                    dst.write(chunk)
+                    wrote += len(chunk)
+                    remaining -= len(chunk)
+            if wrote == 0:
+                part_path.unlink(missing_ok=True)
+                break
+            parts.append(part_path)
+            index += 1
+    return parts
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--rootfs", type=Path, required=True)
@@ -161,15 +193,17 @@ def main() -> None:
     parser.add_argument("--source-commit", required=True)
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--compression", choices=("zstd", "xz"), default="zstd")
+    parser.add_argument(
+        "--max-part-bytes",
+        type=int,
+        default=0,
+        help="Split archives larger than this many bytes into .partNN release assets",
+    )
     args = parser.parse_args()
 
     pack(args.rootfs, args.output, compression=args.compression)
 
-    h = hashlib.sha256()
-    with open(args.output, "rb") as fh:
-        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-            h.update(chunk)
-    digest = h.hexdigest()
+    digest = sha256_file(args.output)
     size = args.output.stat().st_size
 
     manifest = {
@@ -179,6 +213,20 @@ def main() -> None:
         "compressed_bytes": size,
         "source_commit": args.source_commit,
     }
+    if args.max_part_bytes > 0 and size > args.max_part_bytes:
+        base_url = args.url.rsplit("/", 1)[0]
+        part_paths = split_file(args.output, args.max_part_bytes)
+        manifest["parts"] = [
+            {
+                "url": f"{base_url}/{part.name}",
+                "sha256": sha256_file(part),
+                "compressed_bytes": part.stat().st_size,
+            }
+            for part in part_paths
+        ]
+        manifest["url"] = manifest["parts"][0]["url"]
+        args.output.unlink()
+
     args.manifest.parent.mkdir(parents=True, exist_ok=True)
     args.manifest.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(manifest, indent=2))

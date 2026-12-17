@@ -42,7 +42,7 @@ jobs:
           echo "channel=$channel" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=runtime-${version}" >> "$GITHUB_OUTPUT"
-          echo "archive=portal-${version}.tar.xz" >> "$GITHUB_OUTPUT"
+          echo "archive=portal-${version}.tar.zst" >> "$GITHUB_OUTPUT"
 
       - name: Build and pack the Omarchy rootfs
         run: |
@@ -62,14 +62,15 @@ jobs:
               grep -q "^DisableSandbox" /etc/pacman.conf || sed -i "/^\[options\]/a DisableSandbox" /etc/pacman.conf
               pacman-key --init || true
               pacman-key --populate archlinuxarm || true
-              pacman -Syu --noconfirm --needed python zstd xz
+              pacman -Syu --noconfirm --needed python zstd
 
               bash /work/rootfs/build_omarchy_rootfs.sh /tmp/omarchy-rootfs "$VERSION" "$CHANNEL"
 
               python3 /work/rootfs/pack_rootfs.py \
                 --rootfs /tmp/omarchy-rootfs \
                 --output "/work/out/$ARCHIVE" \
-                --compression xz \
+                --compression zstd \
+                --max-part-bytes 1500000000 \
                 --version "$VERSION" \
                 --url "https://github.com/${REPO_SLUG}/releases/download/${TAG}/${ARCHIVE}" \
                 --source-commit "$COMMIT" \
@@ -88,12 +89,13 @@ jobs:
           set -euo pipefail
           tag="${{ steps.ver.outputs.tag }}"
           version="${{ steps.ver.outputs.version }}"
+          shopt -s nullglob
+          assets=(out/portal-*.tar.zst out/portal-*.tar.zst.part* out/omarchy-runtime.json)
           gh release create "$tag" \
             --title "Omarchy Runtime ${version}" \
             --notes-file out/omarchy-runtime.json \
             --latest=false \
-            out/portal-*.tar.xz \
-            out/omarchy-runtime.json
+            "${assets[@]}"
 
       - name: Upload manifest artifact
         uses: actions/upload-artifact@v4
