@@ -698,7 +698,7 @@ index 11a24d7..fb871dc 100644
  
      if (!xwl_gbm->fd_render_node && !xwl_gbm->drm_authenticated) {
          ErrorF("Failed to get wl_drm, disabling Glamor and DRI3\n");
--	return FALSE;
+-        return FALSE;
 +        goto error;
      }
  
