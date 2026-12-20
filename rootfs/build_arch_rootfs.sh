@@ -171,7 +171,7 @@ EOF
 sed -i 's/^#MAKEFLAGS=.*/MAKEFLAGS="-j$(nproc)"/' "$ROOTFS/etc/makepkg.conf"
 ln -sf ../usr/lib/os-release "$ROOTFS/etc/os-release"
 
-echo "==> Configuring locale, hostname, user, sudoers, and keyring"
+echo "==> Configuring locale, hostname, user, and sudoers"
 sed -i 's/^#en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/; s/^#en_GB.UTF-8 UTF-8/en_GB.UTF-8 UTF-8/' "$ROOTFS/etc/locale.gen"
 echo "LANG=en_US.UTF-8" > "$ROOTFS/etc/locale.conf"
 echo "portal" > "$ROOTFS/etc/hostname"
@@ -187,11 +187,16 @@ chroot "$ROOTFS" /bin/bash -euo pipefail -c '
   getent group sudo >/dev/null || groupadd -g 27 sudo
   getent group desktop >/dev/null || groupadd -g 1000 desktop
   if ! id -u desktop >/dev/null 2>&1; then
-    useradd -m -u 1000 -g 1000 -G wheel,sudo,audio,video,input,render -s /bin/bash desktop
+    useradd -M -u 1000 -g 1000 -G wheel,sudo,audio,video,input,render -s /bin/bash desktop
   fi
   mkdir -p /home/desktop/Desktop /home/desktop/Documents /home/desktop/Downloads \
            /home/desktop/Pictures /home/desktop/Videos /home/desktop/.config \
            /home/desktop/.local/share
+  # Explicitly copy the shell defaults. useradd under qemu-user can leave
+  # the first file empty when its copy_file_range syscall fails.
+  for file in /etc/skel/.bash*; do
+    cat "$file" > "/home/desktop/${file##*/}"
+  done
   chown -R 1000:1000 /home/desktop
   chmod 0644 /etc/passwd /etc/group
 
