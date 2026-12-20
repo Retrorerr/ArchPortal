@@ -870,11 +870,11 @@ def check_sonames(packages: list[Package], files: dict[str, dict[str, RepoPkg]])
     out: dict[str, list[str]] = {}
     for pkg in packages:
         own_libs: set[str] = set()
+        # Anywhere in the package: caelestia-hypr keeps its own in /opt.
         for path in pkg.files:
-            if path.startswith("usr/lib/"):
-                base = path.rsplit("/", 1)[-1]
-                if base and ".so" in base:
-                    own_libs.add(base)
+            base = path.rsplit("/", 1)[-1]
+            if ".so" in base:
+                own_libs.add(base)
         for soname, users in sorted(pkg.needed.items()):
             if soname in shipped or soname in own_libs:
                 continue

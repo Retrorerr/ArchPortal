@@ -274,6 +274,11 @@ error: failed to prepare transaction (could not satisfy dependencies)
             {"caelestia-kde": ["caelestia-kde: libmissing.so.1 (needed by usr/bin/caelestia) is no longer shipped"]},
         )
 
+        # A package that keeps its private libraries in /opt.
+        pkg.needed = {"libcava.so.1": ["opt/shell/qml/libplugin.so"]}
+        pkg.files = ["opt/shell/qml/libplugin.so", "opt/shell/lib/libcava.so.1"]
+        self.assertEqual(pr.check_sonames([pkg], alarm_files), {})
+
 
 class Fixture:
     """A small [portal] + ALARM world with kwin, mesa and their inputs."""

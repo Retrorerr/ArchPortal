@@ -1,0 +1,117 @@
+# Caelestia for native Hyprland. Use a private QML tree and command path so
+# this package can coexist with the separately maintained KDE port.
+pkgname=caelestia-hypr
+pkgver=2.6.0
+pkgrel=1
+pkgdesc='Upstream Caelestia shell and CLI for Hyprland (Portal ARM64)'
+arch=(aarch64)
+url=https://github.com/caelestia-dots/shell
+license=(GPL-3.0-only MIT)
+depends=(aubio brightnessctl cliphist dconf fftw fish fuzzel grim hyprland
+         iniparser libnotify libpipewire libpulse libqalculate lm_sensors
+         python python-pillow qt6-base qt6-declarative qt6-imageformats
+         qt6-multimedia qt6-svg qt6-wayland quickshell slurp swappy
+         ttf-cascadia-code-nerd ttf-material-symbols-variable wl-clipboard)
+makedepends=(cmake meson ninja pybind11 python-setuptools qt6-shadertools qt6-tools vulkan-headers)
+options=(!debug !lto)
+_m3=bdc327b29f95394a732baf3c9b19658ba23755b6
+source=("https://github.com/caelestia-dots/shell/releases/download/v$pkgver/caelestia-shell-v$pkgver.tar.gz"
+        "https://github.com/caelestia-dots/cli/releases/download/v1.1.4/caelestia-1.1.4.tar.gz"
+        "m3shapes-$_m3.tar.gz::https://github.com/soramanew/m3shapes/archive/$_m3.tar.gz"
+        "libcava-1.0.0.tar.gz::https://github.com/LukashonakV/cava/archive/1.0.0.tar.gz"
+        "https://files.pythonhosted.org/packages/59/8e/9f4cba4a77c7ffb50c6af8b618fcf1a7a300e3b3c7500d9b74025ebdee48/materialyoucolor-3.1.0.tar.gz")
+sha256sums=(575a7d6b762280bbf0abc4af07d39f5d7e086e953cfb2bf9299df8e927776ebd
+            61573a740cd9524dd218b7b9907f611464d4788a1190de3b82d5eb735d4068b8
+            5ddc5641a51154d6f0aebc072b4c1e5cd161d0137ae7aafc9d9cb84c59a17d06
+            437df0a29e52e555357a06238f4c5cbe6d51b5dd4225700cb7adbb19d8bb9474
+            da40c508080460a26a591ad814692c8f862e2971c9216a1feadae73d8ca258c4)
+_prefix=/opt/caelestia-hypr
+
+build() {
+  local flags=(-G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$_prefix"
+               -DINSTALL_QMLDIR=qml
+               # M3Shapes sits beside its plugin and libcava in our lib; neither
+               # is on the path Qt writes by default.
+               -DCMAKE_INSTALL_RPATH="\$ORIGIN;$_prefix/lib")
+  meson setup cava-build cava-1.0.0 --prefix="$srcdir/cava" --libdir=lib -Dcava_font=false -Dauto_features=disabled
+  meson install -C cava-build
+  # The headers are included as <cava/cavacore.h>; the .pc only names include/cava.
+  sed -i 's|^Cflags:|& -I${includedir}|' cava/lib/pkgconfig/libcava.pc
+  export PKG_CONFIG_PATH="$srcdir/cava/lib/pkgconfig"
+  cmake -S "caelestia-shell-v$pkgver" -B shell-build "${flags[@]}" \
+    -DVERSION="$pkgver" -DGIT_REVISION="$(cat "caelestia-shell-v$pkgver/REVISION")" \
+    -DINSTALL_QSCONFDIR=quickshell/caelestia -DDISTRIBUTOR=ArchPortal
+  cmake --build shell-build --parallel "${JOBS:-4}"
+  cmake -S "m3shapes-$_m3" -B shapes-build "${flags[@]}"
+  cmake --build shapes-build --parallel "${JOBS:-4}"
+  # ALARM's Python names its build host's distcc compilers, which aren't installed here.
+  (cd materialyoucolor-3.1.0 && CXX=g++ LDCXXSHARED='g++ -shared' \
+    python setup.py build_ext --inplace)
+}
+
+_depend() {
+  depends+=("$@")
+}
+
+# As in caelestia-kde: hold pacman -Syu on a soname, Qt private API or Python
+# series change until this package is rebuilt, instead of breaking the shell.
+_abi_depends() {
+  local _elf=() _so _dep _lib _pkg _ver _added=0 _sonames=() _libs=() _pkgs=()
+  mapfile -t _elf < <(find "$pkgdir" -type f -name '*.so*')
+  mapfile -t _sonames < <(
+    { readelf -d "${_elf[@]}" 2>/dev/null || :; } |
+      sed -n 's/.*(NEEDED).*\[\(.*\)\]$/\1/p' | sort -u
+  )
+  for _so in "${_sonames[@]}"; do
+    [[ $_so =~ ^(.+\.so)\.([0-9][0-9.]*)$ ]] || continue
+    _dep="${BASH_REMATCH[1]}=${BASH_REMATCH[2]}-64"
+    # A library the package ships itself is not a dependency.
+    [[ -n "$(find "$pkgdir" -name "$_so" -print -quit)" ]] && continue
+    if pacman -T "$_dep" >/dev/null; then
+      _depend "$_dep"
+      _added=$((_added + 1))
+    fi
+  done
+  echo "$pkgname: $_added soname dependencies"
+  if ((_added == 0)); then
+    error "$pkgname links no library with a versioned soname; the readelf scan is broken"
+    return 1
+  fi
+
+  mapfile -t _libs < <(
+    { readelf -V -W "${_elf[@]}" 2>/dev/null || :; } |
+      awk '/^Version needs section/ {needs = 1}
+           /^Version (symbols|definition) section/ {needs = 0}
+           needs && /File: / {lib = $5}
+           needs && /Name: Qt_[0-9._]*PRIVATE_API/ {print lib}' | sort -u
+  )
+  for _lib in "${_libs[@]}"; do
+    if _pkg="$(pacman -Qqo "/usr/lib/$_lib")"; then _pkgs+=("$_pkg"); fi
+  done
+  if ((${#_pkgs[@]} > 0)); then
+    mapfile -t _pkgs < <(printf '%s\n' "${_pkgs[@]}" | sort -u)
+    for _pkg in "${_pkgs[@]}"; do
+      _ver="$(pacman -Q "$_pkg" | awk '{print $2}')"
+      _depend "$_pkg=${_ver%-*}"
+      echo "Pinning $_pkg=${_ver%-*} (Qt private API)"
+    done
+  fi
+
+  _ver="$(python -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
+  _depend "python>=$_ver" "python<${_ver%.*}.$((${_ver#*.} + 1))"
+}
+
+package() {
+  local dest="$pkgdir$_prefix"
+  DESTDIR="$pkgdir" cmake --install shell-build
+  DESTDIR="$pkgdir" cmake --install shapes-build
+  mkdir -p "$dest"/{lib,bin,python}
+  cp -a cava/lib/libcava.so* "$dest/lib/"
+  cp -r caelestia-1.1.4/src/caelestia materialyoucolor-3.1.0/materialyoucolor "$dest/python/"
+  sed -i "s|/usr/lib/caelestia/|$_prefix/lib/caelestia/|" "$dest/python/caelestia/utils/version.py"
+  printf '%s\n' '#!/bin/sh' 'export PYTHONPATH=/opt/caelestia-hypr/python' 'exec python -m caelestia "$@"' > "$dest/bin/caelestia"
+  chmod 755 "$dest/bin/caelestia"
+  install -Dm644 cava-1.0.0/LICENSE "$pkgdir/usr/share/licenses/$pkgname/cava"
+  install -Dm644 materialyoucolor-3.1.0/LICENSE* "$pkgdir/usr/share/licenses/$pkgname/materialyoucolor"
+  _abi_depends || return 1
+}

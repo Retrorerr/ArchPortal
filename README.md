@@ -9,6 +9,7 @@ Arch Linux ARM (`aarch64`) modular base runtime and custom `[portal]` pacman rep
 - `packages/xorg-xwayland/`: XWayland 26.1.0 with KGSL surfaceless glamor/DRI3, Present wait-fence fixes, and Portal's buffer-leak & depth-24 opaque-format fixes.
 - `packages/quickshell/`: Arch Linux ARM Quickshell rebuilt against ALARM's current Qt 6 patch release with exact `Qt_6_PRIVATE_API` pins (`qt6-base`, `qt6-declarative`), so Qt patch updates hold `pacman -Syu` until rebuilt.
 - `packages/caelestia-kde/`: Unmodified upstream Caelestia KDE shell (`v2.7.6`) and its `kwin_workspace_tracker.so` effect, pinned to the Plasma/KWin release series and linked library sonames.
+- `packages/caelestia-hypr/`: Unmodified upstream Caelestia shell and CLI for Hyprland, kept in `/opt/caelestia-hypr` so it can sit beside `caelestia-kde`.
 - `rootfs/`: Automated desktop-independent Arch Linux ARM rootfs builder and Portal `.tar.zst` packager (zstd level 19, window log 27).
 - `.github/workflows/`: Native ARM64 (`ubuntu-24.04-arm`) GitHub Actions pipelines that build and publish the `[portal]` pacman repository (`repo-aarch64`) and rootfs release tarballs (`runtime-arch-arm64-*`).
 
