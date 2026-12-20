@@ -338,6 +338,24 @@ jobs:
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           source_of() { jq -r --arg b "$1" '.[] | select(.base == $b) | .source' <<<"$MATRIX"; }
+          # GITHUB_TOKEN may not push a ref whose workflow files differ from
+          # main's, and an older source commit has older ones. Only
+          # packages/<base> is read from a tag, so tag this commit when it has
+          # the same recipe, or else this commit with the source's recipe.
+          tag_commit_for() {
+            local base="$1" src="$2" index tree
+            if [[ "$(git rev-parse "$GITHUB_SHA:packages/$base" 2>/dev/null)" == "$(git rev-parse "$src:packages/$base")" ]]; then
+              echo "$GITHUB_SHA"
+              return
+            fi
+            index="$(mktemp -u)"
+            GIT_INDEX_FILE="$index" git read-tree "$GITHUB_SHA"
+            GIT_INDEX_FILE="$index" git rm -rq --cached --ignore-unmatch -- "packages/$base"
+            GIT_INDEX_FILE="$index" git read-tree --prefix="packages/$base/" "$src:packages/$base"
+            tree="$(GIT_INDEX_FILE="$index" git write-tree)"
+            rm -f "$index"
+            git commit-tree "$tree" -p "$GITHUB_SHA" -m "packages/$base as built from $src"
+          }
           rebase_commit=""
           if [[ -n "$REBASED" ]]; then
             moved=()
@@ -366,7 +384,7 @@ jobs:
             if [[ " $REBASED " == *" $base "* ]]; then
               commit="$rebase_commit"
             else
-              commit="$(source_of "$base")"
+              commit="$(tag_commit_for "$base" "$(source_of "$base")")"
             fi
             git tag -f "$tag" "$commit"
             git push -f origin "refs/tags/$tag"
