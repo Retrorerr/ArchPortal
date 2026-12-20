@@ -1,6 +1,6 @@
 # ArchPortal
 
-Arch Linux ARM (`aarch64`) + KDE Plasma 6 runtime and custom `[portal]` pacman repository for **Portal**.
+Arch Linux ARM (`aarch64`) modular base runtime and custom `[portal]` pacman repository for **Portal**.
 
 ## Contents
 
@@ -9,7 +9,7 @@ Arch Linux ARM (`aarch64`) + KDE Plasma 6 runtime and custom `[portal]` pacman r
 - `packages/xorg-xwayland/`: XWayland 26.1.0 with KGSL surfaceless glamor/DRI3, Present wait-fence fixes, and Portal's buffer-leak & depth-24 opaque-format fixes.
 - `packages/quickshell/`: Arch Linux ARM Quickshell rebuilt against ALARM's current Qt 6 patch release with exact `Qt_6_PRIVATE_API` pins (`qt6-base`, `qt6-declarative`), so Qt patch updates hold `pacman -Syu` until rebuilt.
 - `packages/caelestia-kde/`: Unmodified upstream Caelestia KDE shell (`v2.7.6`) and its `kwin_workspace_tracker.so` effect, pinned to the Plasma/KWin release series and linked library sonames.
-- `rootfs/`: Automated Arch Linux ARM + KDE Plasma 6 rootfs builder and Portal `.tar.zst` packager (zstd level 19, window log 27).
+- `rootfs/`: Automated desktop-independent Arch Linux ARM rootfs builder and Portal `.tar.zst` packager (zstd level 19, window log 27).
 - `.github/workflows/`: Native ARM64 (`ubuntu-24.04-arm`) GitHub Actions pipelines that build and publish the `[portal]` pacman repository (`repo-aarch64`) and rootfs release tarballs (`runtime-arch-arm64-*`).
 
 ## Automatic rebuilds
@@ -21,3 +21,13 @@ Arch Linux ARM (`aarch64`) + KDE Plasma 6 runtime and custom `[portal]` pacman r
 New packages are installed with `pacman -Syu` in a clean ALARM container and every ELF file in them must resolve its libraries before anything is published. Problems open or update one issue per package base. Manual runs default to `dry_run` (build and test only); `from_main` builds and publishes named bases from `main`, and `force` rebuilds them from their published commit.
 
 Before replacing assets, the workflow copies the live repository into a `repo-aarch64-backup-<time>` release. To roll back, upload that release's assets to `repo-aarch64` with `--clobber` and delete the newer package files.
+
+## Arch base
+
+Build in an ARM64 Arch Linux ARM container with Python and zstd using
+`bash rootfs/build_arch_rootfs.sh /tmp/arch-rootfs arch-arm64-<version>`.
+Use a fresh, disposable destination. The base includes a Wayland terminal for
+Portal's console, the session bus and pacman. It has no guest desktop or
+compositor. Portal initializes a unique pacman keyring on first setup, then
+installs the selected graphics, desktop and application packages. The
+`/usr/share/portal/arch-base` marker identifies this image format.

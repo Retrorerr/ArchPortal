@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   build-rootfs:
-    name: Build Arch Linux ARM + KDE Plasma 6 rootfs
+    name: Build modular Arch Linux ARM rootfs
     if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
@@ -36,17 +36,7 @@ jobs:
           echo "tag=runtime-${version}" >> "$GITHUB_OUTPUT"
           echo "archive=portal-${version}.tar.zst" >> "$GITHUB_OUTPUT"
 
-      - name: Download [portal] pacman repository
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          mkdir -p "$PWD/portal-repo"
-          gh release download repo-aarch64 --dir "$PWD/portal-repo"
-          ls -lh "$PWD/portal-repo"
-
-      - name: Build and pack Arch Linux ARM KDE Plasma 6 rootfs
+      - name: Build and pack modular Arch Linux ARM rootfs
         run: |
           set -euo pipefail
           mkdir -p "$PWD/out"
@@ -65,7 +55,7 @@ jobs:
               pacman-key --populate archlinuxarm || true
               pacman -Syu --noconfirm --needed python zstd
 
-              bash /work/rootfs/build_arch_rootfs.sh /work/portal-repo /tmp/arch-rootfs "$VERSION"
+              bash /work/rootfs/build_arch_rootfs.sh /tmp/arch-rootfs "$VERSION"
 
               python3 /work/rootfs/pack_rootfs.py \
                 --rootfs /tmp/arch-rootfs \
@@ -89,7 +79,7 @@ jobs:
           tag="${{ steps.ver.outputs.tag }}"
           version="${{ steps.ver.outputs.version }}"
           gh release create "$tag" \
-            --title "ArchPortal Runtime ${version}" \
+            --latest=false --title "ArchPortal Runtime ${version}" \
             --notes-file out/arch-runtime.json \
             out/portal-*.tar.zst \
             out/arch-runtime.json

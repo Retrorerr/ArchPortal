@@ -1,15 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build an Arch Linux ARM + KDE Plasma 6 rootfs for Portal inside an
+# Build an desktop-independent Arch Linux ARM rootfs for Portal inside an
 # aarch64 Arch Linux ARM container (lfdevs/archlinuxarm:base-devel).
 #
 # Usage:
-#   build_arch_rootfs.sh <repo_dir> <rootfs_dir> <version>
+#   build_arch_rootfs.sh <rootfs_dir> <version>
 
-REPO_DIR="${1:?repo_dir required}"
-ROOTFS="${2:?rootfs_dir required}"
-VERSION="${3:?version required}"
+ROOTFS="${1:?rootfs_dir required}"
+VERSION="${2:?version required}"
 
 PORTAL_REPO_URL="https://github.com/Retrorerr/ArchPortal/releases/download/repo-aarch64"
 
@@ -27,7 +26,8 @@ NoExtract = usr/share/ibus/dicts/emoji-* !usr/share/ibus/dicts/emoji-en.dict
 NoExtract = usr/share/doc/*'
 
 echo "==> Preparing rootfs at $ROOTFS (version: $VERSION)"
-rm -rf "$ROOTFS"
+mkdir -p "$ROOTFS"
+[[ -z $(ls -A "$ROOTFS") ]] || { echo "Expected an empty rootfs directory" >&2; exit 1; }
 mkdir -p "$ROOTFS"/{var/lib/pacman,var/cache/pacman/pkg,etc/pacman.d/hooks,usr/share/portal,tmp,dev,proc,sys,run}
 chmod 1777 "$ROOTFS/tmp"
 
@@ -35,8 +35,8 @@ chmod 1777 "$ROOTFS/tmp"
 pacman-key --init || true
 pacman-key --populate archlinuxarm || true
 
-# Build-time pacman config pointing [portal] at the local repo directory
-# (takes precedence over [core]/[extra] so our kwin/mesa/xorg-xwayland win).
+# Bootstrap exclusively from signed ARM packages. The Portal repository
+# is needed only when adding hardware support and desktop modules.
 BUILD_PACMAN_CONF="/tmp/portal-build-pacman.conf"
 cat > "$BUILD_PACMAN_CONF" <<EOF
 [options]
@@ -47,10 +47,6 @@ DisableSandbox
 SigLevel    = Required DatabaseOptional
 LocalFileSigLevel = Optional
 ${NO_EXTRACT}
-
-[portal]
-SigLevel = Optional TrustAll
-Server = file://${REPO_DIR}
 
 [core]
 Include = /etc/pacman.d/mirrorlist
@@ -98,104 +94,27 @@ PACKAGES=(
   python-gobject
   python-dbus
   pacman-contrib
-  xdg-user-dirs
-  xdg-utils
-  shared-mime-info
-  desktop-file-utils
-  wl-clipboard
-  xorg-xauth
-  xorg-xrdb
-  xorg-xinput
-  mesa-utils
-  vulkan-tools
-  libva-utils
-
-  # D-Bus classic daemon (systemd-free; avoids dbus-broker-units)
+  # Session bus, terminal and keyboard for the standalone console.
   dbus
   dbus-daemon-units
-
-  # Portal custom GPU + compositor + XWayland + TCP fakeroot stack (from [portal])
-  mesa
-  vulkan-freedreno
-  vulkan-mesa-implicit-layers
-  xorg-xwayland
-  kwin
-  fakeroot
-
-  # KDE Plasma 6 desktop + bare-minimum everyday apps
-  plasma-desktop
-  plasma-workspace
-  breeze
-  breeze-gtk
-  breeze-icons
-  kde-gtk-config
-  xdg-desktop-portal
-  xdg-desktop-portal-kde
-  xdg-desktop-portal-gtk
-  konsole
-  dolphin
-  ark
-  kate
-  spectacle
-  kdialog
-  qt6-tools
-  kio-extras
-  kscreen
-  polkit-kde-agent
-  plasma-pa
-  plasma-systemmonitor
-  flatpak
-
-  # Audio + Camera + Input Method + Media
-  pipewire
-  pipewire-pulse
-  pipewire-alsa
-  pipewire-jack
-  pipewire-v4l2
-  gst-plugin-pipewire
-  wireplumber
-  libcanberra
-  sound-theme-freedesktop
-  ibus
-  ffmpeg
-  gst-libav
-  gst-plugins-base
-  gst-plugins-good
-
-  # Browser + Fonts
-  firefox
-  noto-fonts
-  noto-fonts-emoji
-  noto-fonts-cjk
+  foot
   ttf-dejavu
-  ttf-liberation
-  inter-font
+  xkeyboard-config
+  libxkbcommon
 )
 
 echo "==> Bootstrapping ${#PACKAGES[@]} seed packages + dependencies"
 pacman --config "$BUILD_PACMAN_CONF" --root "$ROOTFS" --cachedir /var/cache/pacman/pkg \
   --noconfirm --needed -Sy "${PACKAGES[@]}"
 
-# Sanity-verify our [portal] packages actually won over [extra]
-echo "==> Verifying Portal custom packages in rootfs"
-for pkg in kwin mesa vulkan-freedreno xorg-xwayland fakeroot purpose; do
-  ver="$(pacman --root "$ROOTFS" -Q "$pkg")"
-  desc="$(pacman --root "$ROOTFS" -Qi "$pkg" | awk -F': ' '/^Description/{print $2}')"
-  echo "  $ver ($desc)"
-  if [[ "$desc" != *Portal* ]]; then
-    echo "ERROR: expected [portal] build of $pkg, got: $ver ($desc)" >&2
+# A dependency must never silently turn the base back into a desktop.
+for pkg in kwin plasma-workspace plasma-desktop hyprland quickshell firefox dolphin konsole; do
+  if pacman --root "$ROOTFS" -Q "$pkg" >/dev/null 2>&1; then
+    echo "ERROR: unexpected desktop package in Arch base: $pkg" >&2
     exit 1
   fi
 done
-if pacman --root "$ROOTFS" -Q qt6-webengine >/dev/null 2>&1; then
-  echo "ERROR: qt6-webengine must not be installed; something new depends on it:" >&2
-  pacman --root "$ROOTFS" -Qi qt6-webengine | grep '^Required By' >&2
-  exit 1
-fi
-if pacman --root "$ROOTFS" -Q packagekit-qt6 >/dev/null 2>&1; then
-  echo "ERROR: packagekit-qt6 must not be installed (Discover should be Flatpak-only)" >&2
-  exit 1
-fi
+printf '1\n' > "$ROOTFS/usr/share/portal/arch-base"
 
 echo "==> Configuring runtime /etc/pacman.conf and hooks"
 cat > "$ROOTFS/etc/pacman.conf" <<EOF
@@ -262,7 +181,7 @@ cat > "$ROOTFS/etc/hosts" <<'EOF'
 ::1       localhost ip6-localhost ip6-loopback
 EOF
 
-# Generate locales, desktop user (UID/GID 1000), and initialize pacman keyring inside rootfs.
+# Generate locales, desktop user (UID/GID 1000), and generate a fresh keyring on the device at setup.
 chroot "$ROOTFS" /bin/bash -euo pipefail -c '
   locale-gen
   getent group sudo >/dev/null || groupadd -g 27 sudo
@@ -276,11 +195,7 @@ chroot "$ROOTFS" /bin/bash -euo pipefail -c '
   chown -R 1000:1000 /home/desktop
   chmod 0644 /etc/passwd /etc/group
 
-  # Initialize Arch Linux ARM keyring so sudo pacman -Syu works out of the box
-  pacman-key --init
-  pacman-key --populate archlinuxarm
-  # Kill any gpg-agent left running inside the rootfs
-  gpgconf --kill all || true
+
 '
 
 install -d -m 0750 "$ROOTFS/etc/sudoers.d"
