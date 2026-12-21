@@ -1232,7 +1232,9 @@ static QByteArray requestClipboardText(AbstractDataSource *source)
 
 void AnlandBackend::onClipboardChanged()
 {
-    if (m_inFallback) {
+    // At logout ~WaylandServer clears its instance before its clients go, and a
+    // client that owned the clipboard still changes the selection on its way out.
+    if (m_inFallback || !waylandServer()) {
         return;
     }
 
