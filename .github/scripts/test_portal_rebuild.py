@@ -532,6 +532,15 @@ class PlanTest(unittest.TestCase):
         self.f.set("extra", "qt6-base", VERSION="6.12.2-1")
         self.assertEqual(self.f.check("--force", "kwin", issues=issues)["kwin"]["status"], "build")
 
+    def test_built_but_unpublished_is_retried(self):
+        self.f.unsatisfied(("qt6-base=6.12.1", "kwin"))
+        self.f.set("extra", "qt6-base", VERSION="6.12.2-1")
+        fp = self.f.check()["kwin"]["fingerprint"]
+        issues = [{"number": 7, "title": "[portal] kwin: automatic rebuild needs attention",
+                   "body": f"<!-- portal-rebuild fingerprint={fp} -->",
+                   "comments": [{"body": "<!-- portal-rebuild fingerprint=retry -->"}]}]
+        self.assertEqual(self.f.check(issues=issues)["kwin"]["status"], "build")
+
     def test_source_tags_command(self):
         self.f.build()
         built = self.f.tmp / "built"
@@ -562,6 +571,17 @@ class IssueTest(unittest.TestCase):
     def test_failure_reports(self):
         acts = pr.issue_actions(self.base(issue=3), {"kwin": "failure"}, set())
         self.assertEqual([(a["op"], a["issue"]) for a in acts], [("report", 3)])
+        self.assertIn("fingerprint=f1", pr.issue_text(acts[0], "run"))
+
+    def test_unpublished_build_records_a_retry(self):
+        acts = pr.issue_actions(self.base(issue=3), {"kwin": "success"}, set())
+        self.assertEqual([(a["op"], a["issue"]) for a in acts], [("report", 3)])
+        text = pr.issue_text(acts[0], "run")
+        self.assertIn("fingerprint=retry", text)
+        self.assertEqual(pr.FINGERPRINT_RE.findall(text), ["retry"])
+
+    def test_held_build_stays_known(self):
+        acts = pr.issue_actions(self.base(hold=True), {"kwin": "success"}, set())
         self.assertIn("fingerprint=f1", pr.issue_text(acts[0], "run"))
 
     def test_held_series_reports(self):

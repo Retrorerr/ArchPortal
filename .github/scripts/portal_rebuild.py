@@ -73,7 +73,10 @@ MANUAL_REBASE_HINT = {
     "fakeroot": "fakeroot is built from an eworm-de/fakeroot tag; move the source tag by hand",
 }
 ISSUE_TITLE = "[portal] {base}: automatic rebuild needs attention"
-FINGERPRINT_RE = re.compile(r"<!-- portal-rebuild fingerprint=([0-9a-f]+) -->")
+# "retry" is recorded when a build succeeded but did not go live, so the next
+# run builds it again instead of treating it as a known problem.
+FINGERPRINT_RE = re.compile(r"<!-- portal-rebuild fingerprint=([0-9a-f]+|retry) -->")
+RETRY_FINGERPRINT = "retry"
 EXIT_OK = 0
 EXIT_FAIL = 1
 EXIT_ERROR = 2
@@ -1406,6 +1409,7 @@ def issue_actions(plan_json: dict, results: dict[str, str], published: set[str])
             continue
         outcome = results.get(base)
         problems = []
+        retry = False
         if status == "build" and outcome != "success":
             problems.append(f"The {p['action']} to {p['target_version']} failed ({outcome or 'not run'}); "
                             f"[portal] keeps {p['published']}.")
@@ -1414,13 +1418,19 @@ def issue_actions(plan_json: dict, results: dict[str, str], published: set[str])
                             "gates but is held: run the workflow with dry_run=false and "
                             f"publish_series_upgrade={base} to publish it after testing.")
         elif status == "build" and outcome == "success" and base not in published:
-            problems.append(f"{p['target_version']} built but was not published; see the run.")
+            # A failed gate or publish (another package still broken in the
+            # live repo, a rejected tag push) is not this build's fault: retry
+            # it next run, together with whatever else then needs a rebuild.
+            problems.append(f"{p['target_version']} built but was not published; the next run "
+                            "builds it again. See the run.")
+            retry = True
         if status == "blocked":
             problems.append("No automatic rebuild until this is resolved.")
         if p["manual"] or problems or p["attention"]:
             if p["issue_fingerprint"] == p["fingerprint"] and not problems[:1]:
                 continue
-            actions.append({"op": "report", "base": base, "issue": p["issue"], "plan": p, "problems": problems})
+            actions.append({"op": "report", "base": base, "issue": p["issue"], "plan": p, "problems": problems,
+                            "retry": retry})
         elif p["issue"]:
             actions.append({"op": "close", "base": base, "issue": p["issue"], "plan": p, "problems": []})
     return actions
@@ -1441,7 +1451,8 @@ def issue_text(action: dict, run_url: str) -> str:
     ):
         if items:
             lines += ["", f"{title}:"] + [f"- {i}" for i in items]
-    lines += ["", f"<!-- portal-rebuild fingerprint={p['fingerprint']} -->"]
+    fingerprint = RETRY_FINGERPRINT if action.get("retry") else p["fingerprint"]
+    lines += ["", f"<!-- portal-rebuild fingerprint={fingerprint} -->"]
     return "\n".join(lines) + "\n"
 
 
