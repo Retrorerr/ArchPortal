@@ -491,6 +491,32 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(mesa["status"], "manual")
         self.assertTrue(mesa["needs_issue"])
 
+    def driver_policy(self, vetted, blocked=()):
+        path = self.f.tmp / "policy.json"
+        path.write_text(json.dumps({"mesa_layer": {"mode": "vetted", "vetted": vetted, "blocked": list(blocked)}}))
+        return "--driver-policy", str(path)
+
+    def test_mesa_moves_to_the_driver_portal_approved(self):
+        policy = self.driver_policy(["26.3.0-20261205", "27.0.0-20261223", "27.0.0-20261230"])
+        mesa = self.f.check(*policy)["mesa"]
+        self.assertEqual((mesa["status"], mesa["action"], mesa["target_version"], mesa["hold"], mesa["update_sums"]),
+                         ("build", "rebase", "1:27.0.0.20261230-1", False, True))
+        self.assertEqual(self.f.matrix[0]["publish"], "true")
+        # A newer date wins over the order in the file; a blocked driver never ships.
+        policy = self.driver_policy(["27.0.0-20261230", "27.0.0-20261223"], blocked=["27.0.0-20261230"])
+        self.assertEqual(self.f.check(*policy)["mesa"]["target_version"], "1:27.0.0.20261223-1")
+
+    def test_mesa_stays_without_a_newer_approved_driver(self):
+        # Drivers from before the shared source have no archive to build.
+        policy = self.driver_policy(["26.3.0-20261205", "28.0.0-20261222"])
+        self.assertEqual(self.f.check(*policy)["mesa"]["status"], "ok")
+
+    def test_unreadable_driver_policy_fails_closed(self):
+        path = self.f.tmp / "policy.json"
+        path.write_text("{}")
+        with self.assertRaises(AssertionError):
+            self.f.check("--driver-policy", str(path))
+
     def test_alarm_package_needing_a_newer_kwin_blocks(self):
         self.f.unsatisfied(("kwin>=6.8.4", "plasma-workspace"))
         kwin = self.f.check()["kwin"]

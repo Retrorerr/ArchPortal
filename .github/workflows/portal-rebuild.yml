@@ -15,7 +15,9 @@ name: Rebuild [portal] packages for ALARM updates
 #  - a newer ALARM release of kwin or xorg-xwayland is picked up by moving
 #    pkgver and rebuilding; a new release series (Plasma 6.8 -> 6.9) is built
 #    and gated but held until someone publishes it with publish_series_upgrade;
-#    mesa and fakeroot follow fork/git tags and get an issue instead.
+#    fakeroot follows a git tag and gets an issue instead;
+#  - mesa is Portal's graphics driver: when a driver is approved in Portal's
+#    assets/update-policy.json, the same source is built and published here.
 # Nothing is published unless the new packages install with `pacman -Syu` in a
 # clean container and every ELF file in them resolves its libraries. A failed
 # build leaves the live repository untouched and opens or updates one issue per
@@ -115,6 +117,11 @@ jobs:
             --search 'in:title "automatic rebuild needs attention"' \
             --json number,title,body,comments > issues.json
 
+      - name: Read which graphics driver Portal approved
+        run: |
+          curl -fsSL --retry 4 -o driver-policy.json \
+            https://raw.githubusercontent.com/Retrorerr/Portal/main/assets/update-policy.json
+
       - name: Plan
         id: plan
         env:
@@ -127,6 +134,7 @@ jobs:
           python3 .github/scripts/portal_rebuild.py check \
             --alarm "$ALARM_MIRROR" --portal "$PORTAL_REPO" --cache .cache/portal --alarm-cache .cache/alarm \
             --resolve resolve --packages-dir packages --issues-json issues.json --plan plan.json \
+            --driver-policy driver-policy.json \
             --force "$FORCE" --from-main "$FROM_MAIN" --publish-series-upgrade "$PUBLISH_SERIES" \
             --github-output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY"
 
@@ -372,9 +380,9 @@ jobs:
               moved+=("$base $(python3 .github/scripts/portal_rebuild.py set-version --pkgbuild "packages/$base/PKGBUILD")")
               list="$(printf '%s, ' "${moved[@]}")"
               if [[ -z "$rebase_commit" ]]; then
-                git commit -q -m "Rebase ${list%, } onto the Arch Linux ARM release"
+                git commit -q -m "Move ${list%, } to the current release"
               else
-                git commit -q --amend -m "Rebase ${list%, } onto the Arch Linux ARM release"
+                git commit -q --amend -m "Move ${list%, } to the current release"
               fi
               rebase_commit="$(git rev-parse HEAD)"
             done

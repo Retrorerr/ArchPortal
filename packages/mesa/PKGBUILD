@@ -1,6 +1,8 @@
 # Maintainer: Portal / ArchPortal
-# Mesa 27.0.0-devel (lfdevs/mesa-for-android-container) + Portal KGSL/A8xx/Turnip/VA-API fixes.
-# pkgrel is a floor: CI publishes the next pkgrel above the live [portal] one.
+# Portal's graphics driver, from the same source archive as the driver in
+# Debian workspaces (Portal's patches/mesa). pkgver is the driver's version
+# with a dot before its date. The hourly rebuild moves it and the checksums to
+# the driver Portal approved; change the patches in Portal, not here.
 
 pkgbase=mesa
 pkgname=(
@@ -9,9 +11,10 @@ pkgname=(
   vulkan-mesa-implicit-layers
   vulkan-mesa-layers
 )
-pkgver=27.0.0
-_pkgver=${pkgver/[a-z]/-&}
-pkgrel=93.1
+pkgver=27.0.0.20261223
+_driver=${pkgver%.*}-${pkgver##*.}
+_tag=mesa-${pkgver%.*}-devel-portal-${pkgver##*.}
+pkgrel=1
 epoch=1
 pkgdesc="Open-source OpenGL/Vulkan/VA-API drivers (Portal KGSL + Turnip + MediaCodec VA)"
 url="https://www.mesa3d.org/"
@@ -66,26 +69,16 @@ makedepends=(
 )
 options=(!lto !debug)
 source=(
-  "mesa-27.0.0-devel-20261129.tar.gz::https://github.com/lfdevs/mesa-for-android-container/archive/refs/tags/mesa-27.0.0-devel-20261129.tar.gz"
+  "https://github.com/Retrorerr/Portal/releases/download/$_tag/portal-mesa-$_driver.tar.xz"
+  "portal-driver-$_driver.release::https://github.com/Retrorerr/Portal/releases/download/$_tag/portal-driver.release"
 )
-sha256sums=('SKIP')
+sha256sums=('SKIP'
+            'SKIP')
 
 prepare() {
-  ln -sfn "mesa-for-android-container-mesa-27.0.0-devel-20261129" mesa
-  cd mesa
-  echo "$_pkgver-arch$epoch.$pkgrel" >VERSION
-  for p in \
-    0001-portal-kgsl-pipe-wait-timeout.patch \
-    0002-portal-freedreno-blitter-scissor.patch \
-    0003-portal-freedreno-a8xx-3d-clear.patch \
-    0004-portal-turnip-kgsl-priority.patch \
-    0005-portal-va-mediacodec-fixes.patch \
-    0006-portal-kgsl-implicit-sync-dmabuf.patch \
-    0007-portal-kgsl-disable-explicit-sync-heuristic.patch \
-    0008-portal-freedreno-a825-kgsl-chip-id.patch; do
-    echo "Applying $p"
-    patch --batch --forward --no-backup-if-mismatch -Np1 -i "$startdir/patches/$p"
-  done
+  # The archive holds Mesa with Portal's patches applied.
+  ln -sfn "portal-mesa-$_driver" mesa
+  grep -qx "version=$_driver" "portal-driver-$_driver.release"
 }
 
 build() {
@@ -224,6 +217,8 @@ package_mesa() {
     fi
   )
 
+  # Names the driver and the Flatpak builds that belong to it.
+  install -Dm644 "portal-driver-$_driver.release" "$pkgdir/usr/share/portal-driver/release"
   install -Dm644 mesa/docs/license.rst -t "$pkgdir/usr/share/licenses/$pkgname"
   _soname_depends required || return 1
 }

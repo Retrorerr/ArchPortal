@@ -62,14 +62,22 @@ MIN_PACKAGES = {"core": 100, "extra": 1000}
 # "auto": move pkgver to ALARM's release, rebuild and publish (a new release
 # series, e.g. Plasma 6.8 -> 6.9, is built and gated but held until a person
 # publishes it). Anything else: open an issue, since the source cannot be
-# moved mechanically (mesa follows a lfdevs fork tag, fakeroot a git tag).
+# moved mechanically (fakeroot follows a git tag).
 # "follow": like "auto", and a new release series publishes too. For bases
 # with no Portal patches whose upstream starts a series every month (KDE
 # Frameworks), where holding each one for a person would only leave [portal]
 # behind ALARM.
 REBASE_POLICY = {"kwin": "auto", "xorg-xwayland": "auto", "quickshell": "auto", "purpose": "follow"}
+# mesa does not follow ALARM. It is Portal's graphics driver, built from the
+# same source as the one in Debian workspaces, and moves when Portal approves a
+# driver: the newest mesa_layer.vetted entry of Portal's update-policy.json.
+# Driver 27.0.0-20261223 is pkgver 27.0.0.20261223. Older drivers were built
+# from another source and have no archive to build a package from.
+DRIVER_BASE = "mesa"
+DRIVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)-(\d{8})$")
+FIRST_DRIVER = 20261223
 MANUAL_REBASE_HINT = {
-    "mesa": "mesa is built from a lfdevs/mesa-for-android-container tag; move the source to a fork tag based on the new release",
+    "mesa": "mesa is Portal's graphics driver; release one based on the new Mesa from Portal's patches/mesa and approve it",
     "fakeroot": "fakeroot is built from an eworm-de/fakeroot tag; move the source tag by hand",
 }
 ISSUE_TITLE = "[portal] {base}: automatic rebuild needs attention"
@@ -1000,6 +1008,22 @@ def choose_source(plan: BasePlan, packages_dir: Path, from_main: bool) -> None:
     plan.source, plan.source_ref = commit, tag
 
 
+def approved_driver(policy: str) -> str | None:
+    """The pkgver of the newest approved Portal driver in update-policy.json."""
+    try:
+        layer = json.loads(policy)["mesa_layer"]
+        vetted, blocked = layer["vetted"], layer["blocked"]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise CheckError(f"Portal's update policy is unreadable: {exc!r}") from None
+    drivers = []
+    for version in vetted:
+        m = DRIVER_RE.match(version)
+        if m and version not in blocked and int(m.group(4)) >= FIRST_DRIVER:
+            major, minor, patch, date = map(int, m.groups())
+            drivers.append(((date, major, minor, patch), version.replace("-", ".")))
+    return max(drivers)[1] if drivers else None
+
+
 def plan_bases(
     packages_dir: Path,
     published: dict[str, list[Package]],
@@ -1011,6 +1035,7 @@ def plan_bases(
     from_main: set[str],
     publish_series: set[str],
     issues: dict[str, tuple[int, str | None]],
+    driver: str | None = None,
 ) -> list[BasePlan]:
     plans = []
     for base in sorted(p.parent.name for p in packages_dir.glob("*/PKGBUILD")):
@@ -1049,6 +1074,13 @@ def plan_bases(
                 else:
                     hint = MANUAL_REBASE_HINT.get(base, "rebase the PKGBUILD by hand")
                     plan.manual.append(f"ALARM moved {base} to {upstream.version}; [portal] has {ours} ({hint})")
+        # Portal's approved driver.
+        if base == DRIVER_BASE and driver and plan.published:
+            ours = parse_evr(plan.published)[1]
+            if vercmp(driver, ours) > 0:
+                plan.action = "rebase"
+                plan.target_pkgver = driver
+                plan.rebuild.append(f"Portal approved driver {driver}; [portal] has {ours}")
         # ALARM packages that need another version: a rebase may be the fix.
         if plan.action == "rebase":
             plan.rebuild += reverse.get(base, [])
@@ -1215,6 +1247,7 @@ def cmd_check(args: argparse.Namespace) -> int:
         split_list(args.from_main),
         split_list(args.publish_series_upgrade),
         issues,
+        approved_driver(Path(args.driver_policy).read_text(encoding="utf-8")) if args.driver_policy else None,
     )
     settle(repo_plan, issues, False)
     plans.append(repo_plan)
@@ -1509,6 +1542,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--from-main", default="", help="bases to build and publish from main, or 'all'")
     p.add_argument("--publish-series-upgrade", default="", help="bases whose new release series may be published")
     p.add_argument("--issues-json", help="output of gh issue list --json number,title,body,comments")
+    p.add_argument("--driver-policy", help="Portal's assets/update-policy.json, which approves drivers for mesa")
     p.add_argument("--plan", help="write the plan as JSON")
     p.add_argument("--github-output")
     p.set_defaults(func=cmd_check)
