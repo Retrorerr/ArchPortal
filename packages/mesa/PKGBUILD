@@ -90,7 +90,7 @@ build() {
     -D gallium-extra-hud=true
     -D gallium-mediafoundation=disabled
     -D gallium-rusticl=false
-    -D gles1=disabled
+    -D gles1=enabled
     -D html-docs=disabled
     -D intel-rt=disabled
     -D intel-virtio-experimental=true
