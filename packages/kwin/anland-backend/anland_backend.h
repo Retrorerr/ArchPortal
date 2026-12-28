@@ -14,6 +14,7 @@
 #include "core/outputbackend.h"
 
 #include <QByteArray>
+#include <QElapsedTimer>
 #include <QPointer>
 #include <QPointF>
 #include <QVector>
@@ -242,6 +243,7 @@ private:
     QSocketNotifier *m_inputNotifier = nullptr;
     QSocketNotifier *m_bufReadyNotifier = nullptr;
     QTimer *m_reconnectTimer = nullptr;
+    QElapsedTimer m_consumerLost;
 
     bool m_inFallback = false;
     bool m_reconnecting = false;

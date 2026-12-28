@@ -61,6 +61,10 @@ static QString resolveSocketPath(const QString &explicitPath)
     return qEnvironmentVariable("ANLAND_SOCKET");
 }
 static const int s_reconnectIntervalMs = 200;
+// A consumer that resizes its window comes back within milliseconds, and the
+// screen shows nothing new until then. Look for it often at first.
+static const int s_quickReconnectIntervalMs = 4;
+static const int s_quickReconnectForMs = 1000;
 
 /*
  * KWin needs a DRM render device for the GL/EGL path (syncobj timelines, dmabuf
@@ -860,7 +864,8 @@ void AnlandBackend::enterFallback()
     anland_camera_clear();
 
     if (m_reconnectTimer) {
-        m_reconnectTimer->start();
+        m_consumerLost.start();
+        m_reconnectTimer->start(s_quickReconnectIntervalMs);
     }
 }
 
@@ -870,6 +875,9 @@ void AnlandBackend::onReconnectTimer()
     if (!m_inFallback) {
         m_reconnectTimer->stop();
         return;
+    }
+    if (m_reconnectTimer->interval() != s_reconnectIntervalMs && m_consumerLost.hasExpired(s_quickReconnectForMs)) {
+        m_reconnectTimer->setInterval(s_reconnectIntervalMs);
     }
 
     // A dead daemon invalidates the transport context, but not the public
