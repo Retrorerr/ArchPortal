@@ -342,15 +342,15 @@ bool AnlandEglLayer::doEndFrame(const QRegion &renderedDeviceRegion, const QRegi
         return true;
     }
     m_needsInitialPresent = false;
-    glFlush(); // flush pending rendering commands into the dmabuf.
 
     // Wait until the consumer publishes its next target before scheduling a
     // catch-up repaint. The current slot may be selected again, so scheduling
     // here could repaint it forever while a different slot still owes damage.
     // A target change is handled in dispatchSceneEvents().
 
-    // Instead of CPU-blocking on glFinish, create a fence for the just-submitted
-    // GPU work and hand it to the consumer. The consumer passes it to
+    // Instead of CPU-blocking on glFinish, create a fence for the pending GPU work
+    // (which submits that work, so a glFlush() before it would only add a second
+    // submission) and hand it to the consumer. The consumer passes it to
     // ANativeWindow_queueBuffer, so SurfaceFlinger waits on it GPU-side before
     // scanout.
     //

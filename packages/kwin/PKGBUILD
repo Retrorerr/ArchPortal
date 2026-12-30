@@ -99,10 +99,12 @@ source=(
   'kwin.patch'
   'shm-release-after-upload.patch'
   'x11-touch-move-at-touch-point.patch'
+  'cheaper-frames.patch'
 )
 sha256sums=('f5aab060c861f0961b747585da631d7bd781052d5096335af2afbec535daad2b'
             '657c90be8f2051f742a583e4ce38388d502ecaf0e402f2b01743ceb358836f68'
             'cd2d27071eabe7f055d3cd0ce55d51dd7016e98b24582b74659195b2fb1f4871'
+            'SKIP'
             'SKIP'
             'SKIP'
             'SKIP')
@@ -127,6 +129,7 @@ prepare() {
   patch --batch --forward --fuzz=0 --no-backup-if-mismatch -Np1 -i "$srcdir/kwin.patch"
   patch --batch --forward --fuzz=0 --no-backup-if-mismatch -Np1 -i "$srcdir/shm-release-after-upload.patch"
   patch --batch --forward --fuzz=0 --no-backup-if-mismatch -Np1 -i "$srcdir/x11-touch-move-at-touch-point.patch"
+  patch --batch --forward --fuzz=0 --no-backup-if-mismatch -Np1 -i "$srcdir/cheaper-frames.patch"
 }
 
 build() {

@@ -1,0 +1,234 @@
+Make a frame cheaper to compose
+
+* Create GPU fences only where someone waits for them. Each is a submission of
+  its own and ends the render pass.
+* Tell clients to draw their next frame before the current one is painted, not
+  after it was presented.
+* Keep damage inside the surface, so a maximized window no longer repaints the
+  panel below it with every frame.
+* Replace damage of more than 16 rectangles by its bounding box. A scrolled Qt
+  list sends about eighty per frame, and adding them up took a quarter of
+  KWin's main thread.
+
+With the matching change in the Anland backend, KWin takes 10% of a core for a
+scrolled file manager at 120 Hz instead of 16% (Adreno 840, with Mesa's cheap
+fences).
+
+---
+--- a/src/scene/itemrenderer_opengl.cpp
++++ b/src/scene/itemrenderer_opengl.cpp
+@@ -89,6 +89,11 @@
+     m_context->streamingVbo()->endOfFrame();
+     m_context->popFramebuffer();
+ 
++    // A fence is a GPU submission of its own, so ask for one only when a client
++    // waits for it.
++    if (m_releasePoints.empty()) {
++        return;
++    }
+     EGLNativeFence fence(m_renderDevice->eglDisplay());
+     if (fence.isValid()) {
+         for (const auto &releasePoint : m_releasePoints) {
+--- a/src/opengl/glvertexbuffer.cpp
++++ b/src/opengl/glvertexbuffer.cpp
+@@ -221,6 +221,7 @@
+     intptr_t baseAddress;
+     uint8_t *map;
+     std::deque<BufferFence> fences;
++    size_t unfencedSize = 0;
+     FrameSizesArray<4> frameSizes;
+     std::array<VertexAttrib, VertexAttributeCount> attrib;
+     size_t attribStride = 0;
+@@ -333,6 +334,7 @@
+             fences.push_back(BufferFence{
+                 .sync = sync,
+                 .nextEnd = intptr_t(bufferSize)});
++            unfencedSize = 0;
+         } else {
+             return nullptr;
+         }
+@@ -556,6 +558,7 @@
+     // Emit a fence if we have uploaded data
+     if (d->frameSize > 0) {
+         d->frameSizes.push(d->frameSize);
++        d->unfencedSize += d->frameSize;
+         d->frameSize = 0;
+ 
+         // Force the buffer to be reallocated at the beginning of the next frame
+@@ -568,11 +571,16 @@
+             d->bufferSize = 0;
+             d->nextOffset = 0;
+             d->map = nullptr;
+-        } else {
++            d->unfencedSize = 0;
++        } else if (d->unfencedSize >= d->bufferSize / 8) {
++            // A fence is a GPU submission of its own. The fence emitted when the
++            // buffer wraps around already covers whatever has none here, so
++            // these only need to be frequent enough not to wait for long.
+             if (auto sync = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0)) {
+                 d->fences.push_back(BufferFence{
+                     .sync = sync,
+                     .nextEnd = intptr_t(d->nextOffset + d->bufferSize)});
++                d->unfencedSize = 0;
+             }
+         }
+     }
+--- a/src/scene/workspacescene.cpp
++++ b/src/scene/workspacescene.cpp
+@@ -74,7 +74,9 @@
+ #include "scene/surfaceitem.h"
+ #include "scene/windowitem.h"
+ #include "utils/envvar.h"
++#include "wayland/display.h"
+ #include "wayland/seat.h"
++#include "wayland/surface.h"
+ #include "wayland_server.h"
+ #include "window.h"
+ #include "workspace.h"
+@@ -518,6 +520,51 @@
+     return maxHeadroom;
+ }
+ 
++static void preprocessTree(Item *item, ItemRenderer *renderer, SceneView *view)
++{
++    if (!item->isVisible()) {
++        return;
++    }
++    if (view->shouldRenderItem(item)) {
++        item->preprocess(renderer);
++    }
++    const auto childItems = item->childItems();
++    for (Item *childItem : childItems) {
++        preprocessTree(childItem, renderer, view);
++    }
++}
++
++void WorkspaceScene::sendEarlyFrameCallbacks()
++{
++    // The contents of this frame are settled once every client buffer it shows
++    // has been uploaded or referenced, so clients can start their next frame
++    // while this one is painted. Told only after the frame was presented, they
++    // lose that time from every refresh cycle and miss the next one sooner.
++    // The upload comes first: it releases shm buffers, and a client that finds
++    // its buffer busy allocates another one and copies the whole window.
++    if (!m_earlyFrameCallbacksPending || !painted_delegate || !waylandServer()) {
++        return;
++    }
++    m_earlyFrameCallbacksPending = false;
++
++    ItemRenderer *renderer = m_renderers[painted_delegate->renderDevice()].get();
++    for (const Phase2Data &paintData : std::as_const(m_paintContext.phase2Data)) {
++        if (!paintData.deviceRegion.isEmpty()) {
++            preprocessTree(paintData.item, renderer, painted_delegate);
++        }
++    }
++
++    const auto frameTime = std::chrono::duration_cast<std::chrono::milliseconds>(painted_screen->backendOutput()->renderLoop()->lastPresentationTimestamp());
++    for (const Phase2Data &paintData : std::as_const(m_paintContext.phase2Data)) {
++        if (SurfaceInterface *surface = paintData.item->window()->surface()) {
++            surface->traverseTree([&frameTime](SurfaceInterface *surface) {
++                surface->frameRendered(frameTime.count());
++            });
++        }
++    }
++    waylandServer()->display()->flush();
++}
++
+ void WorkspaceScene::frame(SceneView *delegate, OutputFrame *frame)
+ {
+     LogicalOutput *logicalOutput = delegate->logicalOutput();
+@@ -749,7 +796,10 @@
+         return;
+     }
+ 
+-    if (!effects->paintScreen(renderTarget, viewport, m_paintContext.mask, deviceRegion, painted_screen)) {
++    m_earlyFrameCallbacksPending = true;
++    const bool painted = effects->paintScreen(renderTarget, viewport, m_paintContext.mask, deviceRegion, painted_screen);
++    m_earlyFrameCallbacksPending = false;
++    if (!painted) {
+         return;
+     }
+ 
+@@ -772,6 +822,8 @@
+ bool WorkspaceScene::paintGenericScreen(const RenderTarget &renderTarget, const RenderViewport &viewport, int, LogicalOutput *screen)
+ {
+     auto &renderer = m_renderers[painted_delegate->renderDevice()];
++    sendEarlyFrameCallbacks();
++
+     renderer->renderBackground(renderTarget, viewport, Region::infinite());
+ 
+     for (const Phase2Data &paintData : std::as_const(m_paintContext.phase2Data)) {
+@@ -813,6 +865,8 @@
+         }
+     }
+ 
++    sendEarlyFrameCallbacks();
++
+     renderer->renderBackground(renderTarget, viewport, visible);
+ 
+     for (const Phase2Data &paintData : std::as_const(m_paintContext.phase2Data)) {
+--- a/src/scene/workspacescene.h
++++ b/src/scene/workspacescene.h
+@@ -116,6 +116,7 @@
+     void createDndIconItem();
+     void destroyDndIconItem();
+     void updateCursor();
++    void sendEarlyFrameCallbacks();
+ 
+     PaintContext m_paintContext;
+     std::unique_ptr<Item> m_containerItem;
+@@ -123,6 +124,7 @@
+     std::unique_ptr<DragAndDropIconItem> m_dndIcon;
+     std::unique_ptr<CursorItem> m_cursorItem;
+     bool m_layerDebugging = false;
++    bool m_earlyFrameCallbacksPending = false;
+ };
+ 
+ } // namespace
+--- a/src/scene/surfaceitem.cpp
++++ b/src/scene/surfaceitem.cpp
+@@ -156,7 +156,9 @@
+             // Simplified version of ceil(ceil(0.5 * output_scale / surface_scale) / output_scale)
+             const int xPadding = std::ceil(0.5 / xScale);
+             const int yPadding = std::ceil(0.5 / yScale);
+-            viewDamage = viewDamage.grownBy(QMarginsF(xPadding, yPadding, xPadding, yPadding));
++            // The surface only paints inside its rectangle. Damage next to it would
++            // repaint whatever is there, such as a panel below a maximized window.
++            viewDamage = viewDamage.grownBy(QMarginsF(xPadding, yPadding, xPadding, yPadding)) & rect();
+         }
+         scheduleRepaint(view, viewDamage);
+     }
+--- a/src/wayland/surface.cpp
++++ b/src/wayland/surface.cpp
+@@ -240,9 +240,23 @@
+     }
+ }
+ 
++// Toolkits report every item that moved on its own, so a scrolled list arrives
++// as some eighty rectangles that cover nearly all of the area between them.
++// Adding them up, mapping them to the outputs and culling with them then costs
++// more than painting the few pixels that so exact a region leaves out.
++template<typename T>
++static void limitDamage(T &damage)
++{
++    constexpr int maxRects = 16;
++    if (damage.rects().size() > maxRects) {
++        damage = T(damage.boundingRect());
++    }
++}
++
+ void SurfaceInterfacePrivate::surface_damage(Resource *, int32_t x, int32_t y, int32_t width, int32_t height)
+ {
+     pending->damage += Rect(x, y, width, height);
++    limitDamage(pending->damage);
+ }
+ 
+ void SurfaceInterfacePrivate::surface_frame(Resource *resource, uint32_t callback)
+@@ -409,6 +423,7 @@
+ void SurfaceInterfacePrivate::surface_damage_buffer(Resource *resource, int32_t x, int32_t y, int32_t width, int32_t height)
+ {
+     pending->bufferDamage += Rect(x, y, width, height);
++    limitDamage(pending->bufferDamage);
+ }
+ 
+ void SurfaceInterfacePrivate::surface_offset(Resource *resource, int32_t x, int32_t y)
