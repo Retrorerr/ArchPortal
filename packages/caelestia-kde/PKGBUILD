@@ -158,6 +158,13 @@ package() {
     install -Dm644 shell/LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   fi
 
+  # caelestia-shell-ipc, which `caelestia shell` runs, looks for this file here;
+  # upstream's install puts it among the package's data only.
+  install -d "$pkgdir/usr/lib/caelestia/scripts"
+  ln -s /usr/share/caelestia/scripts/lib/shell-process.sh \
+    "$pkgdir/usr/lib/caelestia/scripts/shell-process.sh"
+  [[ -f "$pkgdir/usr/share/caelestia/scripts/lib/shell-process.sh" ]]
+
   # Strip only compiled binaries and shared libraries (skipping the thousands
   # of SVG icons and QML files under /etc/xdg/quickshell/caelestia).
   find "$pkgdir/usr/bin" "$pkgdir/usr/lib" -type f -exec strip --strip-unneeded {} + 2>/dev/null || true
