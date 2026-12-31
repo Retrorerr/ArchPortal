@@ -517,6 +517,39 @@ class PlanTest(unittest.TestCase):
         with self.assertRaises(AssertionError):
             self.f.check("--driver-policy", str(path))
 
+    def releases(self, **tags):
+        # The fixture's kwin stands in for a base that follows its upstream.
+        self.addCleanup(pr.UPSTREAM_RELEASES.pop, "kwin", None)
+        pr.UPSTREAM_RELEASES["kwin"] = "up/stream"
+        path = self.f.tmp / "releases.json"
+        path.write_text(json.dumps(tags))
+        return "--upstream-releases", str(path)
+
+    def test_a_new_upstream_release_is_built_and_published(self):
+        kwin = self.f.check(*self.releases(kwin="v6.10.0"))["kwin"]
+        self.assertEqual((kwin["status"], kwin["action"], kwin["target_version"], kwin["hold"], kwin["update_sums"]),
+                         ("build", "rebase", "6.10.0-1", False, True))
+        self.assertEqual(self.f.matrix[0]["publish"], "true")
+
+    def test_no_newer_upstream_release_changes_nothing(self):
+        for tags in ({"kwin": "v6.8.3"}, {"kwin": "v6.8.2"}, {}, {"kwin": "nightly"}):
+            with self.subTest(tags=tags):
+                kwin = self.f.check(*self.releases(**tags))["kwin"]
+                self.assertEqual((kwin["status"], kwin["needs_issue"]), ("ok", False))
+
+    def test_a_new_major_upstream_release_waits_for_a_person(self):
+        releases = self.releases(kwin="v7.0.0")
+        kwin = self.f.check(*releases)["kwin"]
+        self.assertEqual((kwin["status"], kwin["action"], kwin["needs_issue"]), ("manual", "none", True))
+        kwin = self.f.check(*releases, "--publish-series-upgrade", "kwin")["kwin"]
+        self.assertEqual(self.summary(kwin), ("build", "rebase", "7.0.0-1"))
+        # Waiting must not hold back a rebuild that ALARM makes necessary.
+        self.f.set("extra", "qt6-base", VERSION="6.12.2-1")
+        self.f.unsatisfied(("qt6-base=6.12.1", "kwin"))
+        kwin = self.f.check(*releases)["kwin"]
+        self.assertEqual(self.summary(kwin), ("build", "rebuild", "6.8.3-3.2"))
+        self.assertEqual(self.f.matrix[0]["publish"], "true")
+
     def test_alarm_package_needing_a_newer_kwin_blocks(self):
         self.f.unsatisfied(("kwin>=6.8.4", "plasma-workspace"))
         kwin = self.f.check()["kwin"]

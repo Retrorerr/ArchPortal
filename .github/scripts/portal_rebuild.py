@@ -20,6 +20,7 @@ Subcommands:
   set-version  set pkgver/pkgrel in a PKGBUILD (or print its version)
   pkgrel       print the pkgrel a build must use to supersede the published
                package (used by the manual Build ArchPortal Packages workflow)
+  upstreams    print the bases that follow a GitHub repository's releases
   source-tags  print the pkg/<base>/<version> tag for built packages
   stage        assemble the next repository from the live assets and new
                packages
@@ -76,6 +77,12 @@ REBASE_POLICY = {"kwin": "auto", "xorg-xwayland": "auto", "quickshell": "auto", 
 DRIVER_BASE = "mesa"
 DRIVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)-(\d{8})$")
 FIRST_DRIVER = 20261223
+# Desktop shells ALARM does not ship follow their own releases on GitHub. A new
+# major version (3.x -> 4.0) may change what Portal sets up around the shell, so
+# it opens an issue and waits for publish_series_upgrade; until then the package
+# still gets every rebuild ALARM makes necessary.
+UPSTREAM_RELEASES = {"caelestia-kde": "caelestia-kde/caelestia"}
+RELEASE_TAG_RE = re.compile(r"^v?(\d+(?:\.\d+)+)$")
 MANUAL_REBASE_HINT = {
     "mesa": "mesa is Portal's graphics driver; release one based on the new Mesa from Portal's patches/mesa and approve it",
     "fakeroot": "fakeroot is built from an eworm-de/fakeroot tag; move the source tag by hand",
@@ -1024,6 +1031,15 @@ def approved_driver(policy: str) -> str | None:
     return max(drivers)[1] if drivers else None
 
 
+def upstream_releases(text: str) -> dict[str, str]:
+    """base -> pkgver of the newest upstream release, from {base: release tag}."""
+    try:
+        tags = {str(base): str(tag) for base, tag in json.loads(text).items()}
+    except (ValueError, AttributeError) as exc:
+        raise CheckError(f"the list of upstream releases is unreadable: {exc!r}") from None
+    return {base: m.group(1) for base, tag in tags.items() if (m := RELEASE_TAG_RE.match(tag))}
+
+
 def plan_bases(
     packages_dir: Path,
     published: dict[str, list[Package]],
@@ -1036,6 +1052,7 @@ def plan_bases(
     publish_series: set[str],
     issues: dict[str, tuple[int, str | None]],
     driver: str | None = None,
+    releases: dict[str, str] | None = None,
 ) -> list[BasePlan]:
     plans = []
     for base in sorted(p.parent.name for p in packages_dir.glob("*/PKGBUILD")):
@@ -1081,6 +1098,23 @@ def plan_bases(
                 plan.action = "rebase"
                 plan.target_pkgver = driver
                 plan.rebuild.append(f"Portal approved driver {driver}; [portal] has {ours}")
+        # The shell's own newest release.
+        if base in UPSTREAM_RELEASES and releases is not None and plan.published:
+            ours = parse_evr(plan.published)[1]
+            newest = releases.get(base)
+            if newest is None:
+                # GitHub not answering must not stop the other packages.
+                plan.warnings.append(f"the newest release of {UPSTREAM_RELEASES[base]} could not be read")
+            elif vercmp(newest, ours) > 0:
+                if newest.split(".")[0] != ours.split(".")[0] and base not in publish_series:
+                    plan.manual.append(
+                        f"{UPSTREAM_RELEASES[base]} released {newest}, a new major version; [portal] has {ours}. "
+                        f"Test it with Portal, then publish it with publish_series_upgrade={base}"
+                    )
+                else:
+                    plan.action = "rebase"
+                    plan.target_pkgver = newest
+                    plan.rebuild.append(f"{UPSTREAM_RELEASES[base]} released {newest}; [portal] has {ours}")
         # ALARM packages that need another version: a rebase may be the fix.
         if plan.action == "rebase":
             plan.rebuild += reverse.get(base, [])
@@ -1248,6 +1282,7 @@ def cmd_check(args: argparse.Namespace) -> int:
         split_list(args.publish_series_upgrade),
         issues,
         approved_driver(Path(args.driver_policy).read_text(encoding="utf-8")) if args.driver_policy else None,
+        upstream_releases(Path(args.upstream_releases).read_text(encoding="utf-8")) if args.upstream_releases else None,
     )
     settle(repo_plan, issues, False)
     plans.append(repo_plan)
@@ -1314,6 +1349,12 @@ def cmd_pkgrel(args: argparse.Namespace) -> int:
     rel, why = target_pkgrel(pkgbuild, live)
     print(f"{base}: pkgrel {rel} ({why})", file=sys.stderr)
     print(rel)
+    return EXIT_OK
+
+
+def cmd_upstreams(args: argparse.Namespace) -> int:
+    for base, repo in UPSTREAM_RELEASES.items():
+        print(base, repo)
     return EXIT_OK
 
 
@@ -1543,6 +1584,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--publish-series-upgrade", default="", help="bases whose new release series may be published")
     p.add_argument("--issues-json", help="output of gh issue list --json number,title,body,comments")
     p.add_argument("--driver-policy", help="Portal's assets/update-policy.json, which approves drivers for mesa")
+    p.add_argument("--upstream-releases", help="JSON object: base -> newest upstream release tag")
     p.add_argument("--plan", help="write the plan as JSON")
     p.add_argument("--github-output")
     p.set_defaults(func=cmd_check)
@@ -1558,6 +1600,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--portal", required=True)
     p.add_argument("--base")
     p.set_defaults(func=cmd_pkgrel)
+
+    p = sub.add_parser("upstreams")
+    p.set_defaults(func=cmd_upstreams)
 
     p = sub.add_parser("source-tags")
     p.add_argument("--packages", required=True, nargs="+", help="directories with built packages")

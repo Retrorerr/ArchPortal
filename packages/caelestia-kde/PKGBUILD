@@ -4,9 +4,8 @@
 # pkgrel is a floor: CI publishes the next pkgrel above the live [portal] one.
 
 pkgname=caelestia-kde
-pkgver=2.7.6
-pkgrel=1.1
-_m3shapes_rev=bdc327b29f95394a732baf3c9b19658ba23755b6
+pkgver=3.0.1
+pkgrel=1
 pkgdesc='The Caelestia desktop shell, ported to KDE Plasma 6 (Portal build)'
 arch=('aarch64')
 url='https://github.com/caelestia-kde/caelestia'
@@ -56,6 +55,7 @@ depends=(
 makedepends=(
   cmake
   extra-cmake-modules
+  git
   kwin
   ninja
   qt6-shadertools
@@ -70,26 +70,35 @@ optdepends=(
 provides=('caelestia-shell')
 conflicts=('caelestia-shell' 'caelestia-shell-git')
 options=(!debug !strip)
+# The release's own commit names everything else it is built from (its
+# submodules and the M3Shapes revision), so a new release needs only pkgver.
 source=(
-  "${pkgname}-v${pkgver}.tar.gz::https://github.com/caelestia-kde/caelestia/releases/download/v${pkgver}/${pkgname}-v${pkgver}.tar.gz"
-  "m3shapes-${_m3shapes_rev}.tar.gz::https://github.com/soramanew/m3shapes/archive/${_m3shapes_rev}.tar.gz"
+  "caelestia::git+https://github.com/caelestia-kde/caelestia.git#tag=v${pkgver}"
   "Rubik-VariableFont_wght.ttf::https://github.com/google/fonts/raw/main/ofl/rubik/Rubik%5Bwght%5D.ttf"
 )
 noextract=('Rubik-VariableFont_wght.ttf')
 sha256sums=(
-  '71bafd563ab3ab28b2d9de872656f9d64878f811ae2a059bf6ca3031ec9c084c'
-  '5ddc5641a51154d6f0aebc072b4c1e5cd161d0137ae7aafc9d9cb84c59a17d06'
+  'SKIP'
   '1b3a7437ba2af80e465e773ed60c5036d1ba6ace492d89046dbcf18fb31e4e88'
 )
 
+prepare() {
+  cd caelestia
+  # On a branch of another name than upstream's, the build calls itself a
+  # development version; makepkg checks out one of its own.
+  git checkout -q --detach
+  git submodule update --init --recursive
+
+  local _rev
+  _rev="$(<scripts/m3shapes-revision)"
+  rm -rf "$srcdir/m3shapes"
+  git init -q "$srcdir/m3shapes"
+  git -C "$srcdir/m3shapes" fetch -q --depth 1 https://github.com/soramanew/m3shapes.git "$_rev"
+  git -C "$srcdir/m3shapes" checkout -q FETCH_HEAD
+}
+
 build() {
-  local _src
-  if [[ -d "$srcdir/$pkgname-$pkgver" ]]; then
-    _src="$srcdir/$pkgname-$pkgver"
-  else
-    _src="$srcdir/caelestia-$pkgver"
-  fi
-  cd "$_src"
+  cd caelestia
 
   cmake -B build -S shell -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
@@ -98,7 +107,7 @@ build() {
     -DINSTALL_DATADIR=usr/share/caelestia \
     -DCAELESTIA_PACKAGE=ON \
     -DCAELESTIA_OFFLINE=ON \
-    -DCAELESTIA_M3SHAPES_SOURCE_DIR="$srcdir/m3shapes-${_m3shapes_rev}" \
+    -DCAELESTIA_M3SHAPES_SOURCE_DIR="$srcdir/m3shapes" \
     -DREQUIRE_CAVA=OFF \
     -DDISTRIBUTOR="Portal (ArchPortal)"
   cmake --build build --parallel "${JOBS:-$(nproc)}"
@@ -136,13 +145,7 @@ _depend() {
 }
 
 package() {
-  local _src
-  if [[ -d "$srcdir/$pkgname-$pkgver" ]]; then
-    _src="$srcdir/$pkgname-$pkgver"
-  else
-    _src="$srcdir/caelestia-$pkgver"
-  fi
-  cd "$_src"
+  cd caelestia
 
   DESTDIR="$pkgdir" cmake --install build
   DESTDIR="$pkgdir" cmake --install effect-build
