@@ -11,7 +11,7 @@ pkgname=(
   vulkan-mesa-implicit-layers
   vulkan-mesa-layers
 )
-pkgver=27.0.0.20261228
+pkgver=27.0.0.20261231
 _driver=${pkgver%.*}-${pkgver##*.}
 _tag=mesa-${pkgver%.*}-devel-portal-${pkgver##*.}
 pkgrel=1
@@ -72,8 +72,8 @@ source=(
   "https://github.com/Retrorerr/Portal/releases/download/$_tag/portal-mesa-$_driver.tar.xz"
   "portal-driver-$_driver.release::https://github.com/Retrorerr/Portal/releases/download/$_tag/portal-driver.release"
 )
-sha256sums=('100ffa3e4533255840714cd7684f020392c9b67683a21b90b58a4daca9180bc6'
-            'd6181c091b62fd12ca3fbf603e223ddffb566bab9049858e578e8c37ec5bfef9')
+sha256sums=('9e1ff32eca379220e9c73a6dfc78ef8fbeeb0ce4e9d91fbba60b7734e873e294'
+            '553598555a826e4e6b65ea8fb236c2611dc570f389fedbd3d8de67eca0e3f00b')
 
 prepare() {
   # The archive holds Mesa with Portal's patches applied.
